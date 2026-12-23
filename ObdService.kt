@@ -1,0 +1,274 @@
+package com.example.obdmonitor
+
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.content.Intent
+import android.graphics.PixelFormat
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
+import android.view.Gravity
+import android.view.WindowManager
+import android.widget.TextView
+import java.io.BufferedWriter
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+
+/** Live numbers shared with the screen. */
+object Stat {
+    @Volatile var state = "Stopped"; @Volatile var adapter = "--"; @Volatile var protocol = "--"; @Volatile var pids = 0
+    @Volatile var req = 0L; @Volatile var ok = 0L; @Volatile var fail = 0L; @Volatile var drops = 0; @Volatile var restarts = 0
+    @Volatile var rate = 0.0; @Volatile var avgMs = 0L; @Volatile var maxGap = 0L; @Volatile var lastOkAt = 0L
+    @Volatile var startedAt = 0L; @Volatile var lastError = ""; @Volatile var logPath = ""
+    val values = ConcurrentHashMap<String, String>()
+}
+
+class D(val name: String, val f: (IntArray) -> String)
+class Task(val pid: String, val every: Long, var next: Long = 0)
+
+@SuppressLint("MissingPermission")
+class ObdService : Service() {
+    @Volatile private var running = false
+    @Volatile private var linkUp = false
+    @Volatile private var lastMs = 0L
+    private var gatt: BluetoothGatt? = null
+    private var tx: BluetoothGattCharacteristic? = null
+    private var ready = CountDownLatch(1)
+    private val replies = LinkedBlockingQueue<String>()
+    private val buf = StringBuilder()
+    private val okTimes = ConcurrentLinkedQueue<Long>()
+    private var log: BufferedWriter? = null
+    private var wl: PowerManager.WakeLock? = null
+    private var overlay: TextView? = null
+    private val ui = Handler(Looper.getMainLooper())
+    private val prefs by lazy { getSharedPreferences("obd", MODE_PRIVATE) }
+
+    private val dec = mapOf(
+        "03" to D("Fuel loop") { when (it[0]) { 1 -> "open (cold)"; 2 -> "closed"; 4 -> "open (load)"; else -> "other" } },
+        "04" to D("Load") { "%.0f %%".format(it[0] * 100 / 255.0) },
+        "05" to D("Coolant") { "${it[0] - 40} C" },
+        "06" to D("STFT") { "%.1f %%".format(it[0] * 100 / 128.0 - 100) },
+        "07" to D("LTFT") { "%.1f %%".format(it[0] * 100 / 128.0 - 100) },
+        "0C" to D("RPM") { "${(it[0] * 256 + it[1]) / 4}" },
+        "0D" to D("Speed") { "${it[0]} km/h (${(it[0] * 0.621).toInt()} mph)" },
+        "0E" to D("Timing") { "%.1f deg".format(it[0] / 2.0 - 64) },
+        "0F" to D("IAT") { "${it[0] - 40} C" },
+        "10" to D("MAF") { "%.2f g/s".format((it[0] * 256 + it[1]) / 100.0) },
+        "11" to D("Throttle") { "%.0f %%".format(it[0] * 100 / 255.0) },
+        "14" to D("O2 B1S1") { "%.3f V".format(it[0] / 200.0) },
+        "15" to D("O2 B1S2") { "%.3f V".format(it[0] / 200.0) })
+
+    override fun onBind(i: Intent?): IBinder? = null
+
+    override fun onStartCommand(i: Intent?, flags: Int, id: Int): Int {
+        if (!running) start()
+        return START_STICKY            // if the system kills the service, it restarts it
+    }
+
+    private fun start() {
+        running = true
+        if (!prefs.getBoolean("clean", true)) prefs.edit().putInt("restarts", prefs.getInt("restarts", 0) + 1).apply()
+        prefs.edit().putBoolean("clean", false).apply()      // cleared only by a normal stop; if still false next start, we were killed
+        Stat.restarts = prefs.getInt("restarts", 0); Stat.startedAt = System.currentTimeMillis(); Stat.state = "Starting"
+        getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel("obd", "OBD monitor", NotificationManager.IMPORTANCE_LOW))
+        startForeground(1, note("Starting"))
+        wl = (getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "obd:svc").also { it.acquire() }
+        val dir = File(getExternalFilesDir(null), "logs").also { it.mkdirs() }
+        val f = File(dir, "obd_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".jsonl")
+        log = f.bufferedWriter(); Stat.logPath = f.absolutePath
+        event("service_start restarts=${Stat.restarts}")
+        Thread { loop() }.start()
+        Thread { heartbeat() }.start()
+    }
+
+    private fun note(t: String): Notification = Notification.Builder(this, "obd").setContentTitle("OBD monitor").setContentText(t)
+        .setSmallIcon(android.R.drawable.stat_notify_sync).setOngoing(true)
+        .setContentIntent(PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)).build()
+
+    private fun logLine(s: String) { synchronized(this) { try { log?.write(s); log?.newLine() } catch (e: Exception) {} } }
+    private fun event(n: String) = logLine("""{"t":${System.currentTimeMillis()},"ev":"${n.replace('"', ' ')}"}""")
+    private fun clean(s: String?) = (s ?: "").replace(Regex("[\\r\\n>]+"), " ").trim()
+
+    /* ---------- Bluetooth LE link ---------- */
+    private val cb = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            if (newState == BluetoothProfile.STATE_CONNECTED) { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH); g.discoverServices() }
+            else { linkUp = false; ready.countDown(); event("link_down status=$status") }
+        }
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            var rx: BluetoothGattCharacteristic? = null; var wr: BluetoothGattCharacteristic? = null
+            for (s in g.services) {
+                var r: BluetoothGattCharacteristic? = null; var w: BluetoothGattCharacteristic? = null
+                for (c in s.characteristics) {
+                    val p = c.properties
+                    if (r == null && (p and (BluetoothGattCharacteristic.PROPERTY_NOTIFY or BluetoothGattCharacteristic.PROPERTY_INDICATE)) != 0) r = c
+                    if (w == null && (p and (BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)) != 0) w = c
+                }
+                if (r != null && w != null) { rx = r; wr = w; break }
+            }
+            if (rx == null || wr == null) { ready.countDown(); return }
+            tx = wr
+            g.setCharacteristicNotification(rx, true)
+            val d = rx.getDescriptor(UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"))
+            d.value = if ((rx.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE else BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+            g.writeDescriptor(d)
+        }
+        override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) { if (status == BluetoothGatt.GATT_SUCCESS) linkUp = true; ready.countDown() }
+        override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) { feed(c.value) }
+        override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, v: ByteArray) { feed(v) }
+    }
+
+    private fun feed(b: ByteArray) {
+        synchronized(buf) {
+            buf.append(String(b, Charsets.ISO_8859_1))
+            val body = buf.toString().trimStart('>', ' ', '\r', '\n')       // ignore a stale prompt from the previous command
+            if (body.isNotBlank() && body.trimEnd().endsWith('>')) { buf.setLength(0); replies.offer(body) }
+        }
+    }
+
+    private fun send(cmd: String, ms: Long = 3000): String? {
+        val t = tx ?: return null; val g = gatt ?: return null
+        replies.clear(); synchronized(buf) { buf.setLength(0) }
+        t.writeType = if ((t.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT else BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        t.value = (cmd + "\r").toByteArray(); g.writeCharacteristic(t)
+        val t0 = System.nanoTime()
+        val r = replies.poll(ms, TimeUnit.MILLISECONDS)
+        lastMs = (System.nanoTime() - t0) / 1_000_000
+        return r
+    }
+
+    private fun bytes(r: String?, pid: String): IntArray? {
+        r ?: return null
+        for (line in r.split('\r', '\n')) {
+            val s = line.filter { it.isDigit() || it in 'A'..'F' || it in 'a'..'f' }.uppercase()
+            if (s.startsWith("41$pid")) return s.drop(4).chunked(2).filter { it.length == 2 }.map { it.toInt(16) }.toIntArray()
+        }
+        return null
+    }
+
+    /* ---------- connection and polling ---------- */
+    private fun loop() {
+        var wait = 2000L
+        while (running) {
+            val addr = prefs.getString("addr", null)
+            if (addr == null) { Stat.state = "Choose an adapter first"; Thread.sleep(2000); continue }
+            try { connectOnce(addr); wait = 2000L } catch (e: Exception) { Stat.lastError = e.message ?: "error"; event("error ${e.message}") }
+            linkUp = false; try { gatt?.close() } catch (e: Exception) {}; gatt = null
+            if (running) { Stat.drops++; Stat.state = "Reconnecting in ${wait / 1000} s"; Thread.sleep(wait); wait = minOf(wait * 2, 15000) }
+        }
+    }
+
+    private fun connectOnce(addr: String) {
+        Stat.state = "Connecting"; ready = CountDownLatch(1); linkUp = false; tx = null
+        val dev = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter.getRemoteDevice(addr)
+        gatt = dev.connectGatt(this, false, cb, BluetoothDevice.TRANSPORT_LE)
+        if (!ready.await(20, TimeUnit.SECONDS) || !linkUp || tx == null) throw RuntimeException("no BLE serial service")
+        Stat.adapter = clean(send("ATI", 2000))
+        for (c in listOf("ATD", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP2")) send(c, 2000)      // 2 = J1850 VPW
+        var sup = scanPids()
+        if (sup.isEmpty()) { send("ATSP0", 2000); send("0100", 15000); sup = scanPids() }
+        if (sup.isEmpty()) throw RuntimeException("car did not answer (key on?)")
+        val fast = prefs.getBoolean("fast", true)
+        if (fast) send("ATAT2", 2000)
+        Stat.protocol = clean(send("ATDP", 2000)); Stat.pids = sup.size
+        event("connected pids=${sup.size} fast=$fast")
+        pollLoop(sup, fast)
+    }
+
+    private fun scanPids(): Set<String> {
+        val out = mutableSetOf<String>(); var base = 0
+        while (base <= 0xC0) {
+            val b = bytes(send("01%02X".format(base), 8000), "%02X".format(base)) ?: break
+            if (b.size < 4) break
+            for (i in 0 until 32) if ((b[i / 8] and (0x80 shr (i % 8))) != 0) out.add("%02X".format(base + i + 1))
+            if ((b[3] and 1) == 0) break
+            base += 0x20
+        }
+        return out
+    }
+
+    private fun pollLoop(sup: Set<String>, fast: Boolean) {
+        val tasks = listOf("0D" to 2000L, "10" to 2000L, "06" to 2000L, "0C" to 2000L, "04" to 4000L, "11" to 4000L, "0E" to 4000L,
+            "05" to 10000L, "0F" to 10000L, "07" to 10000L, "03" to 10000L, "14" to 10000L, "15" to 10000L)
+            .filter { it.first in sup }.map { Task(it.first, it.second) }
+        var nextV = 0L; var fails = 0; var lastOk = System.currentTimeMillis()
+        Stat.state = "Monitoring"
+        while (running && linkUp && fails < 5 && System.currentTimeMillis() - lastOk < 10000) {
+            val now = System.currentTimeMillis()
+            if (now >= nextV) { Stat.values["Battery"] = clean(send("ATRV", 2000)); nextV = now + 30000; continue }
+            val t = tasks.minByOrNull { it.next } ?: break
+            if (t.next > now) { Thread.sleep(minOf(t.next - now, 50L)); continue }
+            t.next = now + t.every
+            val b = bytes(send("01" + t.pid + if (fast) "1" else "", 3000), t.pid); Stat.req++
+            val d = dec[t.pid]!!
+            val txt = try { if (b != null) d.f(b) else null } catch (e: Exception) { null }
+            val n = System.currentTimeMillis()
+            if (txt != null) {
+                fails = 0; Stat.ok++; Stat.maxGap = maxOf(Stat.maxGap, n - lastOk); lastOk = n; Stat.lastOkAt = n; okTimes.add(n)
+                Stat.avgMs = if (Stat.avgMs == 0L) lastMs else (Stat.avgMs * 9 + lastMs) / 10
+                Stat.values[d.name] = txt
+                logLine("""{"t":$n,"pid":"${t.pid}","ms":$lastMs,"v":"$txt"}""")
+            } else { fails++; Stat.fail++; logLine("""{"t":$n,"ev":"fail","pid":"${t.pid}"}""") }
+        }
+    }
+
+    /* ---------- heartbeat, notification, floating status ---------- */
+    private fun heartbeat() {
+        var n = 0
+        while (running) {
+            Thread.sleep(2000)
+            val now = System.currentTimeMillis()
+            while (okTimes.peek()?.let { it < now - 10000 } == true) okTimes.poll()
+            Stat.rate = okTimes.size / 10.0
+            getSystemService(NotificationManager::class.java).notify(1, note(overlayText()))
+            ui.post { syncOverlay() }
+            if (++n % 5 == 0) { event("hb"); synchronized(this) { try { log?.flush() } catch (e: Exception) {} } }   // heartbeat gaps in the log reveal a frozen or killed app
+        }
+    }
+
+    private fun overlayText() = "OBD ${Stat.state}  ${"%.1f".format(Stat.rate)}/s  err ${Stat.fail}  ${Stat.values["Speed"] ?: ""}  ${Stat.values["Coolant"] ?: ""}"
+
+    private fun syncOverlay() {
+        val want = prefs.getBoolean("overlay", false) && Settings.canDrawOverlays(this)
+        val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        if (!want) { overlay?.let { wm.removeView(it) }; overlay = null; return }
+        overlay?.let { it.text = overlayText(); return }
+        val v = TextView(this).apply { setTextColor(0xFFFFFFFF.toInt()); setBackgroundColor(0xAA000000.toInt()); setPadding(16, 8, 16, 8); textSize = 16f; text = overlayText() }
+        val lp = WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.END; x = 16; y = 16 }
+        wm.addView(v, lp); overlay = v
+    }
+
+    override fun onDestroy() {
+        running = false; linkUp = false
+        prefs.edit().putBoolean("clean", true).apply()         // a normal stop
+        event("service_stop"); try { log?.close() } catch (e: Exception) {}
+        try { gatt?.close() } catch (e: Exception) {}
+        overlay?.let { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it) }; overlay = null
+        wl?.let { if (it.isHeld) it.release() }
+        Stat.state = "Stopped"
+        super.onDestroy()
+    }
+}
