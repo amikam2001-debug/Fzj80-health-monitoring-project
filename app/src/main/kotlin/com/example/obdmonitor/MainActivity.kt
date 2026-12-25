@@ -39,6 +39,7 @@ class MainActivity : Activity() {
         btn("Allow background running") { startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))) }
         btn("Floating status on/off") { overlayToggle() }
         btn("Fast mode on/off (next connect)") { val v = !prefs.getBoolean("fast", true); prefs.edit().putBoolean("fast", v).apply(); toast("Fast mode " + if (v) "on" else "off") }
+        btn("Save logs to Downloads") { exportLogs() }
         tv = TextView(this).apply { textSize = 16f; typeface = Typeface.MONOSPACE }
         box.addView(tv)
         setContentView(ScrollView(this).apply { addView(box) })
@@ -67,16 +68,42 @@ class MainActivity : Activity() {
         if (!perms()) return
         val ad = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
         if (!ad.isEnabled) { toast("Turn Bluetooth on"); return }
+        val bonded = ad.bondedDevices.toList()
+        val items = bonded.map { "Paired: ${it.name ?: "(no name)"}  ${it.address}" } + "Scan for unpaired BLE adapters"
+        AlertDialog.Builder(this).setTitle("Pick the OBD adapter").setItems(items.toTypedArray()) { _, i ->
+            if (i < bonded.size) {
+                prefs.edit().putString("addr", bonded[i].address).putString("name", bonded[i].name ?: "").putString("mode", "classic").apply()
+                toast("Saved: classic Bluetooth, like Torque")
+            } else scanBle(ad)
+        }.show()
+    }
+
+    private fun scanBle(ad: android.bluetooth.BluetoothAdapter) {
         val found = LinkedHashMap<String, String>(); val sc = ad.bluetoothLeScanner
         val cb = object : ScanCallback() { override fun onScanResult(type: Int, r: ScanResult) { found[r.device.address] = r.device.name ?: "(no name)" } }
         sc.startScan(cb); toast("Scanning for 6 seconds")
         h.postDelayed({
             sc.stopScan(cb)
             val addrs = found.keys.toList()
-            AlertDialog.Builder(this).setTitle("Pick the OBD adapter").setItems(addrs.map { "${found[it]}  $it" }.toTypedArray()) { _, i ->
-                prefs.edit().putString("addr", addrs[i]).putString("name", found[addrs[i]]).apply()
+            AlertDialog.Builder(this).setTitle("BLE adapters found").setItems(addrs.map { "${found[it]}  $it" }.toTypedArray()) { _, i ->
+                prefs.edit().putString("addr", addrs[i]).putString("name", found[addrs[i]]).putString("mode", "ble").apply()
             }.show()
         }, 6000)
+    }
+
+    private fun exportLogs() {
+        if (Build.VERSION.SDK_INT < 29) { toast("Needs Android 10 or newer"); return }
+        var n = 0
+        java.io.File(getExternalFilesDir(null), "logs").listFiles()?.filter { it.length() > 0 }?.forEach { f ->
+            val v = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, f.name)
+                put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/json")
+                put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Download/obd-monitor")
+            }
+            val uri = contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)
+            if (uri != null) { contentResolver.openOutputStream(uri)?.use { o -> f.inputStream().use { it.copyTo(o) } }; n++ }
+        }
+        toast("Copied $n log file(s) to Download/obd-monitor")
     }
 
     private fun report(): String {
@@ -84,7 +111,7 @@ class MainActivity : Activity() {
         val up = if (s.startedAt > 0 && s.state != "Stopped") (now - s.startedAt) / 1000 else 0
         val age = if (s.lastOkAt > 0) (now - s.lastOkAt) / 1000.0 else -1.0
         return buildString {
-            append("State: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")}  ${s.adapter}\nProtocol: ${s.protocol}   PIDs: ${s.pids}\n")
+            append("State: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")} (${prefs.getString("mode", "ble")})  ${s.adapter}\nProtocol: ${s.protocol}   PIDs: ${s.pids}\n")
             append("Service up: ${up / 60} min ${up % 60} s   unexpected restarts: ${s.restarts}\n")
             append("Reads per second: ${"%.1f".format(s.rate)}   avg reply: ${s.avgMs} ms\n")
             append("Requests: ${s.req}   failed: ${s.fail}\nLink drops: ${s.drops}   longest gap: ${"%.1f".format(s.maxGap / 1000.0)} s\n")
