@@ -13,6 +13,11 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothSocket
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
 import android.content.Intent
 import android.graphics.PixelFormat
 import android.os.Handler
@@ -55,6 +60,16 @@ class ObdService : Service() {
     private var gatt: BluetoothGatt? = null
     private var tx: BluetoothGattCharacteristic? = null
     private var ready = CountDownLatch(1)
+    private var sock: BluetoothSocket? = null
+    @Volatile private var sockOut: java.io.OutputStream? = null
+    private val SPP = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
+    // Logs every Bluetooth connect/disconnect (adapter, iPhone, ...) so a drop can be matched with what caused it.
+    private val btEvents = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            val d: BluetoothDevice? = i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+            event("bt ${i.action?.substringAfterLast('.')} ${d?.name ?: ""} ${d?.address ?: ""} state=${i.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)}")
+        }
+    }
     private val replies = LinkedBlockingQueue<String>()
     private val buf = StringBuilder()
     private val okTimes = ConcurrentLinkedQueue<Long>()
@@ -97,7 +112,8 @@ class ObdService : Service() {
         val dir = File(getExternalFilesDir(null), "logs").also { it.mkdirs() }
         val f = File(dir, "obd_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".jsonl")
         log = f.bufferedWriter(); Stat.logPath = f.absolutePath
-        event("service_start restarts=${Stat.restarts}")
+        event("service_start restarts=${Stat.restarts} mode=${prefs.getString("mode", "ble")}")
+        registerReceiver(btEvents, IntentFilter().apply { addAction(BluetoothDevice.ACTION_ACL_CONNECTED); addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED); addAction(BluetoothAdapter.ACTION_STATE_CHANGED) })
         Thread { loop() }.start()
         Thread { heartbeat() }.start()
     }
@@ -148,10 +164,15 @@ class ObdService : Service() {
     }
 
     private fun send(cmd: String, ms: Long = 3000): String? {
-        val t = tx ?: return null; val g = gatt ?: return null
         replies.clear(); synchronized(buf) { buf.setLength(0) }
-        t.writeType = if ((t.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT else BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-        t.value = (cmd + "\r").toByteArray(); g.writeCharacteristic(t)
+        val so = sockOut
+        if (so != null) {                                           // classic Bluetooth (SPP) link
+            try { so.write((cmd + "\r").toByteArray()); so.flush() } catch (e: Exception) { linkUp = false; return null }
+        } else {                                                    // BLE link
+            val t = tx ?: return null; val g = gatt ?: return null
+            t.writeType = if ((t.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT else BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+            t.value = (cmd + "\r").toByteArray(); g.writeCharacteristic(t)
+        }
         val t0 = System.nanoTime()
         val r = replies.poll(ms, TimeUnit.MILLISECONDS)
         lastMs = (System.nanoTime() - t0) / 1_000_000
@@ -175,15 +196,19 @@ class ObdService : Service() {
             if (addr == null) { Stat.state = "Choose an adapter first"; Thread.sleep(2000); continue }
             try { connectOnce(addr); wait = 2000L } catch (e: Exception) { Stat.lastError = e.message ?: "error"; event("error ${e.message}") }
             linkUp = false; try { gatt?.close() } catch (e: Exception) {}; gatt = null
+            try { sock?.close() } catch (e: Exception) {}; sock = null; sockOut = null
             if (running) { Stat.drops++; Stat.state = "Reconnecting in ${wait / 1000} s"; Thread.sleep(wait); wait = minOf(wait * 2, 15000) }
         }
     }
 
     private fun connectOnce(addr: String) {
-        Stat.state = "Connecting"; ready = CountDownLatch(1); linkUp = false; tx = null
-        val dev = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter.getRemoteDevice(addr)
-        gatt = dev.connectGatt(this, false, cb, BluetoothDevice.TRANSPORT_LE)
-        if (!ready.await(20, TimeUnit.SECONDS) || !linkUp || tx == null) throw RuntimeException("no BLE serial service")
+        Stat.state = "Connecting"; ready = CountDownLatch(1); linkUp = false; tx = null; sockOut = null
+        val ad = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+        val dev = ad.getRemoteDevice(addr)
+        if (prefs.getString("mode", "ble") == "classic") openClassic(ad, dev) else {
+            gatt = dev.connectGatt(this, false, cb, BluetoothDevice.TRANSPORT_LE)
+            if (!ready.await(20, TimeUnit.SECONDS) || !linkUp || tx == null) throw RuntimeException("no BLE serial service")
+        }
         Stat.adapter = clean(send("ATI", 2000))
         for (c in listOf("ATD", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP2")) send(c, 2000)      // 2 = J1850 VPW
         var sup = scanPids()
@@ -194,6 +219,28 @@ class ObdService : Service() {
         Stat.protocol = clean(send("ATDP", 2000)); Stat.pids = sup.size
         event("connected pids=${sup.size} fast=$fast")
         pollLoop(sup, fast)
+    }
+
+    private fun openClassic(ad: BluetoothAdapter, dev: BluetoothDevice) {
+        ad.cancelDiscovery()
+        var s: BluetoothSocket? = null; var err = ""
+        for (m in 0..2) {
+            try {
+                val c = when (m) {
+                    0 -> dev.createRfcommSocketToServiceRecord(SPP)
+                    1 -> dev.createInsecureRfcommSocketToServiceRecord(SPP)
+                    else -> dev.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType).invoke(dev, 1) as BluetoothSocket
+                }
+                c.connect(); s = c; break
+            } catch (e: Exception) { err = e.message ?: "connect failed" }
+        }
+        if (s == null) throw RuntimeException("classic connect failed: $err (is the adapter paired in Bluetooth settings?)")
+        sock = s; sockOut = s.outputStream; linkUp = true
+        Thread {
+            val inp = s.inputStream; val b = ByteArray(512)
+            try { while (true) { val n = inp.read(b); if (n < 0) break; feed(b.copyOf(n)) } } catch (e: Exception) {}
+            linkUp = false; event("classic_link_down")
+        }.start()
     }
 
     private fun scanPids(): Set<String> {
@@ -243,7 +290,7 @@ class ObdService : Service() {
             Stat.rate = okTimes.size / 10.0
             getSystemService(NotificationManager::class.java).notify(1, note(overlayText()))
             ui.post { syncOverlay() }
-            if (++n % 5 == 0) { event("hb"); synchronized(this) { try { log?.flush() } catch (e: Exception) {} } }   // heartbeat gaps in the log reveal a frozen or killed app
+            if (++n % 5 == 0) event("hb"); synchronized(this) { try { log?.flush() } catch (e: Exception) {} }   // heartbeat gaps in the log reveal a frozen or killed app
         }
     }
 
@@ -263,6 +310,8 @@ class ObdService : Service() {
 
     override fun onDestroy() {
         running = false; linkUp = false
+        try { unregisterReceiver(btEvents) } catch (e: Exception) {}
+        try { sock?.close() } catch (e: Exception) {}
         prefs.edit().putBoolean("clean", true).apply()         // a normal stop
         event("service_stop"); try { log?.close() } catch (e: Exception) {}
         try { gatt?.close() } catch (e: Exception) {}
