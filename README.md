@@ -9,3 +9,7 @@ Install: copy the APK to a USB stick, open it on the head unit, allow "install u
 First run: 1. Choose adapter (key on, adapter plugged in). 2. Start monitoring. Tap Allow background running and Floating status.
 
 CarPlay test: leave it running 30 minutes with CarPlay on screen. Check: link drops, longest gap, unexpected restarts, failed requests. Logs: Android/data/com.example.obdmonitor/files/logs (JSON lines; "hb" lines every 10 s show if the app froze).
+
+v0.2: pair the adapter in the unit's Bluetooth settings first (CarPlay disconnected), then tap Choose adapter and pick the Paired entry. Tap Start monitoring before CarPlay connects. Use Save logs to Downloads to export logs.
+
+v0.3: reconnects immediately when Bluetooth or the adapter returns, reuses the known sensor list after a drop, polls faster on classic Bluetooth, shows version and last outage.

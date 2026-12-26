@@ -45,7 +45,7 @@ object Stat {
     @Volatile var state = "Stopped"; @Volatile var adapter = "--"; @Volatile var protocol = "--"; @Volatile var pids = 0
     @Volatile var req = 0L; @Volatile var ok = 0L; @Volatile var fail = 0L; @Volatile var drops = 0; @Volatile var restarts = 0
     @Volatile var rate = 0.0; @Volatile var avgMs = 0L; @Volatile var maxGap = 0L; @Volatile var lastOkAt = 0L
-    @Volatile var startedAt = 0L; @Volatile var lastError = ""; @Volatile var logPath = ""
+    @Volatile var startedAt = 0L; @Volatile var lastError = ""; @Volatile var logPath = ""; @Volatile var lastOutage = 0.0
     val values = ConcurrentHashMap<String, String>()
 }
 
@@ -63,11 +63,17 @@ class ObdService : Service() {
     private var sock: BluetoothSocket? = null
     @Volatile private var sockOut: java.io.OutputStream? = null
     private val SPP = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
+    private val wake = java.util.concurrent.Semaphore(0)
+    private var knownPids: Set<String> = emptySet()
+    private var downAt = 0L
+    @Volatile private var wasConnected = false
     // Logs every Bluetooth connect/disconnect (adapter, iPhone, ...) so a drop can be matched with what caused it.
     private val btEvents = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
             val d: BluetoothDevice? = i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
             event("bt ${i.action?.substringAfterLast('.')} ${d?.name ?: ""} ${d?.address ?: ""} state=${i.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)}")
+            val st = i.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)
+            if (st == BluetoothAdapter.STATE_ON || (i.action == BluetoothDevice.ACTION_ACL_CONNECTED && d?.address == prefs.getString("addr", null))) wake.release()   // reconnect right away
         }
     }
     private val replies = LinkedBlockingQueue<String>()
@@ -190,14 +196,19 @@ class ObdService : Service() {
 
     /* ---------- connection and polling ---------- */
     private fun loop() {
-        var wait = 2000L
+        var wait = 1000L
         while (running) {
             val addr = prefs.getString("addr", null)
             if (addr == null) { Stat.state = "Choose an adapter first"; Thread.sleep(2000); continue }
-            try { connectOnce(addr); wait = 2000L } catch (e: Exception) { Stat.lastError = e.message ?: "error"; event("error ${e.message}") }
+            try { connectOnce(addr); wait = 1000L } catch (e: Exception) { Stat.lastError = e.message ?: "error"; event("error ${e.message}") }
+            if (wasConnected) { downAt = System.currentTimeMillis(); wasConnected = false; wait = 1000L }
             linkUp = false; try { gatt?.close() } catch (e: Exception) {}; gatt = null
             try { sock?.close() } catch (e: Exception) {}; sock = null; sockOut = null
-            if (running) { Stat.drops++; Stat.state = "Reconnecting in ${wait / 1000} s"; Thread.sleep(wait); wait = minOf(wait * 2, 15000) }
+            if (running) {
+                Stat.drops++; Stat.state = "Reconnecting"
+                wake.tryAcquire(wait, TimeUnit.MILLISECONDS); wake.drainPermits()      // wakes early when Bluetooth or the adapter comes back
+                wait = minOf(wait * 2, 5000)
+            }
         }
     }
 
@@ -211,14 +222,18 @@ class ObdService : Service() {
         }
         Stat.adapter = clean(send("ATI", 2000))
         for (c in listOf("ATD", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP2")) send(c, 2000)      // 2 = J1850 VPW
-        var sup = scanPids()
+        var sup = if (knownPids.isNotEmpty()) knownPids else scanPids()      // after a drop, reuse the known list so reading resumes quickly
         if (sup.isEmpty()) { send("ATSP0", 2000); send("0100", 15000); sup = scanPids() }
         if (sup.isEmpty()) throw RuntimeException("car did not answer (key on?)")
+        knownPids = sup
         val fast = prefs.getBoolean("fast", true)
         if (fast) send("ATAT2", 2000)
         Stat.protocol = clean(send("ATDP", 2000)); Stat.pids = sup.size
         event("connected pids=${sup.size} fast=$fast")
+        wasConnected = true
+        if (downAt > 0) { Stat.lastOutage = (System.currentTimeMillis() - downAt) / 1000.0; event("outage_s=${Stat.lastOutage}"); downAt = 0 }
         pollLoop(sup, fast)
+        if (linkUp) knownPids = emptySet()      // stopped for a reason other than a link drop: re-scan next time
     }
 
     private fun openClassic(ad: BluetoothAdapter, dev: BluetoothDevice) {
@@ -256,9 +271,10 @@ class ObdService : Service() {
     }
 
     private fun pollLoop(sup: Set<String>, fast: Boolean) {
+        val speedUp = if (prefs.getString("mode", "ble") == "classic") 2L else 1L      // classic Bluetooth answers in about 50 ms, so poll twice as often
         val tasks = listOf("0D" to 2000L, "10" to 2000L, "06" to 2000L, "0C" to 2000L, "04" to 4000L, "11" to 4000L, "0E" to 4000L,
             "05" to 10000L, "0F" to 10000L, "07" to 10000L, "03" to 10000L, "14" to 10000L, "15" to 10000L)
-            .filter { it.first in sup }.map { Task(it.first, it.second) }
+            .filter { it.first in sup }.map { Task(it.first, it.second / speedUp) }
         var nextV = 0L; var fails = 0; var lastOk = System.currentTimeMillis()
         Stat.state = "Monitoring"
         while (running && linkUp && fails < 5 && System.currentTimeMillis() - lastOk < 10000) {
