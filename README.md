@@ -15,3 +15,5 @@ v0.2: pair the adapter in the unit's Bluetooth settings first (CarPlay disconnec
 v0.3: reconnects immediately when Bluetooth or the adapter returns, reuses the known sensor list after a drop, polls faster on classic Bluetooth, shows version and last outage.
 
 v0.4: logs raw adapter replies for init and failures, resets the adapter (ATZ) after repeated failed connects, wakes the bus with 0100 after a reconnect, waits while the unit's Bluetooth is off.
+
+v0.5: logs the adapter voltage (volt lines) at connect and every 30 s, resets the adapter (ATZ) on every classic reconnect.

@@ -226,7 +226,7 @@ class ObdService : Service() {
             gatt = dev.connectGatt(this, false, cb, BluetoothDevice.TRANSPORT_LE)
             if (!ready.await(20, TimeUnit.SECONDS) || !linkUp || tx == null) throw RuntimeException("no BLE serial service")
         }
-        if (badConnects >= 2) { event("atz -> ${clean(send("ATZ", 3000))}"); Thread.sleep(700) }      // adapter may be hung after repeated failures: full reset
+        if (badConnects >= 2 || prefs.getString("mode", "ble") == "classic") { event("atz -> ${clean(send("ATZ", 3000))}"); Thread.sleep(700) }      // adapter may be hung after repeated failures: full reset
         Stat.adapter = clean(send("ATI", 2000))
         for (c in listOf("ATD", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP2")) event("init $c -> ${clean(send(c, 2000))}")      // 2 = J1850 VPW
         if (knownPids.isNotEmpty() && bytes(send("0100", 6000), "00") == null) knownPids = emptySet()      // wake the bus first; if the car is silent, do a full scan
@@ -287,7 +287,7 @@ class ObdService : Service() {
         Stat.state = "Monitoring"
         while (running && linkUp && fails < 5 && System.currentTimeMillis() - lastOk < 10000) {
             val now = System.currentTimeMillis()
-            if (now >= nextV) { Stat.values["Battery"] = clean(send("ATRV", 2000)); nextV = now + 30000; continue }
+            if (now >= nextV) { val v = clean(send("ATRV", 2000)); Stat.values["Battery"] = v; event("volt $v"); nextV = now + 30000; continue }
             val t = tasks.minByOrNull { it.next } ?: break
             if (t.next > now) { Thread.sleep(minOf(t.next - now, 50L)); continue }
             t.next = now + t.every
