@@ -68,6 +68,9 @@ class ObdService : Service() {
     private var downAt = 0L
     @Volatile private var wasConnected = false
     @Volatile private var btOn = true
+    private var lastEnable = 0L
+    private var sessionStart = 0L
+    private var flap = 0
     private var badConnects = 0
     // Logs every Bluetooth connect/disconnect (adapter, iPhone, ...) so a drop can be matched with what caused it.
     private val btEvents = object : BroadcastReceiver() {
@@ -75,7 +78,7 @@ class ObdService : Service() {
             val d: BluetoothDevice? = i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
             event("bt ${i.action?.substringAfterLast('.')} ${d?.name ?: ""} ${d?.address ?: ""} state=${i.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)}")
             val st = i.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)
-            if (st == BluetoothAdapter.STATE_OFF) btOn = false
+            if (st == BluetoothAdapter.STATE_OFF) { btOn = false; if (running && prefs.getBoolean("autoBt", true)) ui.postDelayed({ tryEnable() }, 1500) }   // switch the radio back on, as Torque seems to
             if (st == BluetoothAdapter.STATE_ON) btOn = true
             if (st == BluetoothAdapter.STATE_ON || (i.action == BluetoothDevice.ACTION_ACL_CONNECTED && d?.address == prefs.getString("addr", null))) wake.release()   // reconnect right away
         }
@@ -205,9 +208,13 @@ class ObdService : Service() {
         while (running) {
             val addr = prefs.getString("addr", null)
             if (addr == null) { Stat.state = "Choose an adapter first"; Thread.sleep(2000); continue }
-            if (!btOn) { Stat.state = "Waiting: the unit's Bluetooth is off"; wake.tryAcquire(2000, TimeUnit.MILLISECONDS); wake.drainPermits(); continue }
+            if (!btOn) { Stat.state = "Waiting: the unit's Bluetooth is off"; if (prefs.getBoolean("autoBt", true)) tryEnable(); wake.tryAcquire(2000, TimeUnit.MILLISECONDS); wake.drainPermits(); continue }
             try { connectOnce(addr); wait = 1000L } catch (e: Exception) { Stat.lastError = e.message ?: "error"; event("error ${e.message}"); badConnects++ }
-            if (wasConnected) { downAt = System.currentTimeMillis(); wasConnected = false; wait = 1000L }
+            if (wasConnected) {
+                downAt = System.currentTimeMillis(); wasConnected = false; wait = 1000L
+                flap = if (downAt - sessionStart < 15000) flap + 1 else 0
+                if (flap >= 3) { Stat.state = "Adapter busy or unstable (another app using it?)"; event("flapping"); Thread.sleep(8000); flap = 0 }   // do not fight another app for the adapter
+            }
             linkUp = false; try { gatt?.close() } catch (e: Exception) {}; gatt = null
             try { sock?.close() } catch (e: Exception) {}; sock = null; sockOut = null
             if (running) {
@@ -226,7 +233,7 @@ class ObdService : Service() {
             gatt = dev.connectGatt(this, false, cb, BluetoothDevice.TRANSPORT_LE)
             if (!ready.await(20, TimeUnit.SECONDS) || !linkUp || tx == null) throw RuntimeException("no BLE serial service")
         }
-        if (badConnects >= 2 || prefs.getString("mode", "ble") == "classic") { event("atz -> ${clean(send("ATZ", 3000))}"); Thread.sleep(700) }      // adapter may be hung after repeated failures: full reset
+        if (badConnects >= 2) { event("atz -> ${clean(send("ATZ", 3000))}"); Thread.sleep(700) }      // adapter may be hung after repeated failures: full reset
         Stat.adapter = clean(send("ATI", 2000))
         for (c in listOf("ATD", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP2")) event("init $c -> ${clean(send(c, 2000))}")      // 2 = J1850 VPW
         if (knownPids.isNotEmpty() && bytes(send("0100", 6000), "00") == null) knownPids = emptySet()      // wake the bus first; if the car is silent, do a full scan
@@ -238,10 +245,17 @@ class ObdService : Service() {
         if (fast) send("ATAT2", 2000)
         Stat.protocol = clean(send("ATDP", 2000)); Stat.pids = sup.size
         event("connected pids=${sup.size} fast=$fast")
-        wasConnected = true; badConnects = 0
+        wasConnected = true; badConnects = 0; sessionStart = System.currentTimeMillis()
         if (downAt > 0) { Stat.lastOutage = (System.currentTimeMillis() - downAt) / 1000.0; event("outage_s=${Stat.lastOutage}"); downAt = 0 }
         pollLoop(sup, fast)
         if (linkUp) knownPids = emptySet()      // stopped for a reason other than a link drop: re-scan next time
+    }
+
+    // The unit turns Bluetooth off after the iPhone connects. Switch it back on (needs targetSdk 32 or lower).
+    private fun tryEnable() {
+        val now = System.currentTimeMillis(); if (now - lastEnable < 4000) return; lastEnable = now
+        try { val ad = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter; event("bt_enable result=${ad.enable()}") }
+        catch (e: Exception) { event("bt_enable failed ${e.message}") }
     }
 
     private fun openClassic(ad: BluetoothAdapter, dev: BluetoothDevice) {
