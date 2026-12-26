@@ -13,3 +13,5 @@ CarPlay test: leave it running 30 minutes with CarPlay on screen. Check: link dr
 v0.2: pair the adapter in the unit's Bluetooth settings first (CarPlay disconnected), then tap Choose adapter and pick the Paired entry. Tap Start monitoring before CarPlay connects. Use Save logs to Downloads to export logs.
 
 v0.3: reconnects immediately when Bluetooth or the adapter returns, reuses the known sensor list after a drop, polls faster on classic Bluetooth, shows version and last outage.
+
+v0.4: logs raw adapter replies for init and failures, resets the adapter (ATZ) after repeated failed connects, wakes the bus with 0100 after a reconnect, waits while the unit's Bluetooth is off.

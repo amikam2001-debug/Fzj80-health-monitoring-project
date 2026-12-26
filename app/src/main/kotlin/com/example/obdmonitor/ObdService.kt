@@ -67,12 +67,16 @@ class ObdService : Service() {
     private var knownPids: Set<String> = emptySet()
     private var downAt = 0L
     @Volatile private var wasConnected = false
+    @Volatile private var btOn = true
+    private var badConnects = 0
     // Logs every Bluetooth connect/disconnect (adapter, iPhone, ...) so a drop can be matched with what caused it.
     private val btEvents = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
             val d: BluetoothDevice? = i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
             event("bt ${i.action?.substringAfterLast('.')} ${d?.name ?: ""} ${d?.address ?: ""} state=${i.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)}")
             val st = i.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)
+            if (st == BluetoothAdapter.STATE_OFF) btOn = false
+            if (st == BluetoothAdapter.STATE_ON) btOn = true
             if (st == BluetoothAdapter.STATE_ON || (i.action == BluetoothDevice.ACTION_ACL_CONNECTED && d?.address == prefs.getString("addr", null))) wake.release()   // reconnect right away
         }
     }
@@ -119,6 +123,7 @@ class ObdService : Service() {
         val f = File(dir, "obd_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".jsonl")
         log = f.bufferedWriter(); Stat.logPath = f.absolutePath
         event("service_start restarts=${Stat.restarts} mode=${prefs.getString("mode", "ble")}")
+        btOn = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter.isEnabled
         registerReceiver(btEvents, IntentFilter().apply { addAction(BluetoothDevice.ACTION_ACL_CONNECTED); addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED); addAction(BluetoothAdapter.ACTION_STATE_CHANGED) })
         Thread { loop() }.start()
         Thread { heartbeat() }.start()
@@ -200,7 +205,8 @@ class ObdService : Service() {
         while (running) {
             val addr = prefs.getString("addr", null)
             if (addr == null) { Stat.state = "Choose an adapter first"; Thread.sleep(2000); continue }
-            try { connectOnce(addr); wait = 1000L } catch (e: Exception) { Stat.lastError = e.message ?: "error"; event("error ${e.message}") }
+            if (!btOn) { Stat.state = "Waiting: the unit's Bluetooth is off"; wake.tryAcquire(2000, TimeUnit.MILLISECONDS); wake.drainPermits(); continue }
+            try { connectOnce(addr); wait = 1000L } catch (e: Exception) { Stat.lastError = e.message ?: "error"; event("error ${e.message}"); badConnects++ }
             if (wasConnected) { downAt = System.currentTimeMillis(); wasConnected = false; wait = 1000L }
             linkUp = false; try { gatt?.close() } catch (e: Exception) {}; gatt = null
             try { sock?.close() } catch (e: Exception) {}; sock = null; sockOut = null
@@ -220,8 +226,10 @@ class ObdService : Service() {
             gatt = dev.connectGatt(this, false, cb, BluetoothDevice.TRANSPORT_LE)
             if (!ready.await(20, TimeUnit.SECONDS) || !linkUp || tx == null) throw RuntimeException("no BLE serial service")
         }
+        if (badConnects >= 2) { event("atz -> ${clean(send("ATZ", 3000))}"); Thread.sleep(700) }      // adapter may be hung after repeated failures: full reset
         Stat.adapter = clean(send("ATI", 2000))
-        for (c in listOf("ATD", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP2")) send(c, 2000)      // 2 = J1850 VPW
+        for (c in listOf("ATD", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP2")) event("init $c -> ${clean(send(c, 2000))}")      // 2 = J1850 VPW
+        if (knownPids.isNotEmpty() && bytes(send("0100", 6000), "00") == null) knownPids = emptySet()      // wake the bus first; if the car is silent, do a full scan
         var sup = if (knownPids.isNotEmpty()) knownPids else scanPids()      // after a drop, reuse the known list so reading resumes quickly
         if (sup.isEmpty()) { send("ATSP0", 2000); send("0100", 15000); sup = scanPids() }
         if (sup.isEmpty()) throw RuntimeException("car did not answer (key on?)")
@@ -230,7 +238,7 @@ class ObdService : Service() {
         if (fast) send("ATAT2", 2000)
         Stat.protocol = clean(send("ATDP", 2000)); Stat.pids = sup.size
         event("connected pids=${sup.size} fast=$fast")
-        wasConnected = true
+        wasConnected = true; badConnects = 0
         if (downAt > 0) { Stat.lastOutage = (System.currentTimeMillis() - downAt) / 1000.0; event("outage_s=${Stat.lastOutage}"); downAt = 0 }
         pollLoop(sup, fast)
         if (linkUp) knownPids = emptySet()      // stopped for a reason other than a link drop: re-scan next time
@@ -283,7 +291,7 @@ class ObdService : Service() {
             val t = tasks.minByOrNull { it.next } ?: break
             if (t.next > now) { Thread.sleep(minOf(t.next - now, 50L)); continue }
             t.next = now + t.every
-            val b = bytes(send("01" + t.pid + if (fast) "1" else "", 3000), t.pid); Stat.req++
+            val raw = send("01" + t.pid + if (fast) "1" else "", 3000); val b = bytes(raw, t.pid); Stat.req++
             val d = dec[t.pid]!!
             val txt = try { if (b != null) d.f(b) else null } catch (e: Exception) { null }
             val n = System.currentTimeMillis()
@@ -292,7 +300,7 @@ class ObdService : Service() {
                 Stat.avgMs = if (Stat.avgMs == 0L) lastMs else (Stat.avgMs * 9 + lastMs) / 10
                 Stat.values[d.name] = txt
                 logLine("""{"t":$n,"pid":"${t.pid}","ms":$lastMs,"v":"$txt"}""")
-            } else { fails++; Stat.fail++; logLine("""{"t":$n,"ev":"fail","pid":"${t.pid}"}""") }
+            } else { fails++; Stat.fail++; logLine("""{"t":$n,"ev":"fail","pid":"${t.pid}","raw":"${clean(raw).replace('"', ' ').take(40)}"}""") }
         }
     }
 
