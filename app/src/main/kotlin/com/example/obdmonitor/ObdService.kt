@@ -353,6 +353,7 @@ class ObdService : Service() {
             try { Monitor.tick(now) } catch (e: Exception) { event("monitor error ${e.message}") }
             if (n % 2 == 0) getSystemService(NotificationManager::class.java).notify(1, note(overlayText()))
             ui.post { syncOverlay() }
+            if (n % 7200 == 120) Updater.checkAsync(this, prefs)
             if (n % 120 == 60) Uploader.runAsync(this, prefs, File(getExternalFilesDir(null), "logs"))
             if (++n % 10 == 0) event("hb")      // heartbeat gaps in the log reveal a frozen or killed app
             synchronized(this) { try { log?.flush() } catch (e: Exception) {} }

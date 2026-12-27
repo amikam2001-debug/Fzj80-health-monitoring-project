@@ -1,5 +1,9 @@
 name: build
 on: [push, workflow_dispatch]
+permissions:
+  contents: write
+env:
+  HAS_KEY: ${{ secrets.KEYSTORE_B64 != '' }}
 jobs:
   apk:
     runs-on: ubuntu-latest
@@ -9,6 +13,21 @@ jobs:
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v3
         with: { gradle-version: 8.7 }
+      - name: Fixed signing key (so each build installs over the last one)
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KS_B64" ]; then echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/obd.jks"; echo "KEYSTORE_FILE=$RUNNER_TEMP/obd.jks" >> "$GITHUB_ENV"; else echo "No KEYSTORE_B64 secret: using a temporary debug key"; fi
       - run: gradle assembleDebug --no-daemon
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      - run: cp app/build/outputs/apk/debug/app-debug.apk obd-monitor.apk
       - uses: actions/upload-artifact@v4
-        with: { name: obd-monitor-apk, path: app/build/outputs/apk/debug/*.apk }
+        with: { name: obd-monitor-apk, path: obd-monitor.apk }
+      - name: Publish release (the app looks here for updates)
+        if: env.HAS_KEY == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MSG: ${{ github.event.head_commit.message }}
+        run: gh release create "build-${{ github.run_number }}" obd-monitor.apk --title "Build ${{ github.run_number }}" --notes "$MSG"

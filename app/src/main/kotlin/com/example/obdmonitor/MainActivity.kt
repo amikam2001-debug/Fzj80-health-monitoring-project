@@ -430,15 +430,23 @@ class MainActivity : Activity() {
         btn("I filled the tank (reset fuel estimate)") { AlertDialog.Builder(this).setTitle("Tank filled to the pump click?").setMessage("This resets the fuel estimate to a full 25 gallons.").setPositiveButton("Yes") { _, _ -> Monitor.filled() }.setNegativeButton("Cancel", null).show() }
         btn("Save logs to Downloads") { exportLogs() }
         btn("Upload setup (repo and token)") { uploadSetup() }
+        btn("Check for app update / install") { if (Updater.readyFile != null) { if (!Updater.install(this)) Toast.makeText(this, "Allow installs from this app, then tap again", Toast.LENGTH_LONG).show() } else { Updater.checkAsync(this, prefs, true); Toast.makeText(this, "Checking... see Diagnostics", Toast.LENGTH_SHORT).show() } }
         btn("Upload logs now") { Uploader.runAsync(this, prefs, File(getExternalFilesDir(null), "logs")); Toast.makeText(this, Uploader.status, Toast.LENGTH_SHORT).show() }
         diag = tv("", 16f, DIM).apply { typeface = Typeface.MONOSPACE }; col.addView(diag, vl(WRAP, px(16f)))
         sv.addView(col); return sv
     }
 
+    private var updatePrompted = false
     private val tick = object : Runnable { override fun run() { refresh(); h.postDelayed(this, 500) } }
 
     override fun onResume() {
         super.onResume(); h.post(tick)
+        if (Updater.readyFile != null && !updatePrompted && (Monitor.mph.isNaN() || Monitor.mph < 1.0)) {      // only when parked
+            updatePrompted = true
+            AlertDialog.Builder(this).setTitle("App update ready").setMessage("${Updater.readyName} is downloaded. Install now? Android will ask you to confirm.")
+                .setPositiveButton("Install") { _, _ -> if (!Updater.install(this)) Toast.makeText(this, "Allow installs from this app, then tap Install again in Settings", Toast.LENGTH_LONG).show() }
+                .setNegativeButton("Later", null).show()
+        }
         // start monitoring on its own once an adapter is chosen, unless it was stopped on purpose
         if (prefs.getString("addr", null) != null && Stat.state == "Stopped" && !prefs.getBoolean("userStopped", false) && hasPerms())
             startForegroundService(Intent(this, ObdService::class.java))
@@ -554,7 +562,7 @@ class MainActivity : Activity() {
         val up = if (s.startedAt > 0 && s.state != "Stopped") (now - s.startedAt) / 1000 else 0
         val age = if (s.lastOkAt > 0) (now - s.lastOkAt) / 1000.0 else -1.0
         return buildString {
-            append("OBD Monitor v1.2\nUpload: ${Uploader.status}\nState: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")} (${prefs.getString("mode", "ble")})  ${s.adapter}\nProtocol: ${s.protocol}   PIDs: ${s.pids}   Auto BT: ${if (prefs.getBoolean("autoBt", true)) "on" else "off"}\n")
+            append("OBD Monitor v1.3\nUpload: ${Uploader.status}\nUpdate: ${Updater.status}\nState: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")} (${prefs.getString("mode", "ble")})  ${s.adapter}\nProtocol: ${s.protocol}   PIDs: ${s.pids}   Auto BT: ${if (prefs.getBoolean("autoBt", true)) "on" else "off"}\n")
             append("Service up: ${up / 60} min ${up % 60} s   unexpected restarts: ${s.restarts}\n")
             append("Reads per second: ${"%.1f".format(s.rate)}   avg reply: ${s.avgMs} ms\n")
             append("Requests: ${s.req}   failed: ${s.fail}\nLink drops: ${s.drops}   longest gap: ${"%.1f".format(s.maxGap / 1000.0)} s   last outage: ${"%.1f".format(s.lastOutage)} s\n")
