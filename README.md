@@ -23,3 +23,5 @@ v0.6: switches the unit's Bluetooth back on after the unit turns it off (targetS
 v0.7: button to switch the Bluetooth auto re-enable on/off (for call-audio tests), ATZ after the first failed connect, no re-enable attempts after 3 minutes without data.
 
 v1.0: new Drive screen (coolant, load, intake temperature, fuel economy and fuel estimate, battery, fuel trim, events), first alert rules, Alerts list, Settings with the old controls. Trends and Trips are placeholders.
+
+v1.1: Trends and Trips tabs, saved trips, pre-trip check, trouble-code reading every 60 s, net fuel trim alert, tap an event for details.

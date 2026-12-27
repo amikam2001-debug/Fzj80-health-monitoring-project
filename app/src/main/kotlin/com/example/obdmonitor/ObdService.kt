@@ -283,6 +283,26 @@ class ObdService : Service() {
         }.start()
     }
 
+    private fun readCodes() {
+        fun grab(mode: String, head: String): List<String>? {
+            val r = send(mode, 4000) ?: return null
+            val out = ArrayList<String>()
+            for (line in r.split('\r', '\n')) {
+                val s = line.filter { it.isDigit() || it in 'A'..'F' || it in 'a'..'f' }.uppercase()
+                if (!s.startsWith(head)) continue
+                val d = s.drop(2); var i = 0
+                while (i + 3 < d.length) {
+                    val v = d.substring(i, i + 4).toInt(16)
+                    if (v != 0) out.add("PCBU"[v shr 14].toString() + ((v shr 12) and 3) + (v and 0xFFF).toString(16).uppercase().padStart(3, '0'))
+                    i += 4
+                }
+            }
+            return out
+        }
+        val st = grab("03", "43"); val pe = grab("07", "47")
+        if (st != null && pe != null) { event("codes stored=$st pending=$pe"); Monitor.setCodes(st, pe) }
+    }
+
     private fun scanPids(): Set<String> {
         val out = mutableSetOf<String>(); var base = 0
         while (base <= 0xC0) {
@@ -300,11 +320,12 @@ class ObdService : Service() {
         val tasks = listOf("0D" to 2000L, "10" to 2000L, "06" to 2000L, "0C" to 2000L, "04" to 4000L, "11" to 4000L, "0E" to 4000L,
             "05" to 10000L, "0F" to 10000L, "07" to 10000L, "03" to 10000L, "14" to 10000L, "15" to 10000L)
             .filter { it.first in sup }.map { Task(it.first, it.second / speedUp) }
-        var nextV = 0L; var fails = 0; var lastOk = System.currentTimeMillis()
+        var nextCodes = System.currentTimeMillis() + 5000; var nextV = 0L; var fails = 0; var lastOk = System.currentTimeMillis()
         Stat.state = "Monitoring"
         while (running && linkUp && fails < 5 && System.currentTimeMillis() - lastOk < 10000) {
             val now = System.currentTimeMillis()
             if (now >= nextV) { val v = clean(send("ATRV", 2000)); Stat.values["Battery"] = v; Monitor.voltage(v); event("volt $v"); nextV = now + 30000; continue }
+            if (now >= nextCodes) { readCodes(); nextCodes = now + 60000; continue }
             val t = tasks.minByOrNull { it.next } ?: break
             if (t.next > now) { Thread.sleep(minOf(t.next - now, 50L)); continue }
             t.next = now + t.every

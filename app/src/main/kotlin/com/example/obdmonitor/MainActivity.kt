@@ -11,6 +11,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Canvas
+import android.graphics.DashPathEffect
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
@@ -127,8 +128,8 @@ class MainActivity : Activity() {
             val w = width.toFloat(); val hh = height.toFloat()
             fun y(t: Double) = (hh - (t - 120) / 100.0 * hh).toFloat().coerceIn(3f, hh - 3f)
             p.style = Paint.Style.FILL; p.color = 0x245FD0A0; cv.drawRect(0f, y(200.0), w, y(170.0), p)
-            val data = Monitor.history(); if (data.size < 2) return
-            val t0 = data.last().first - 600000
+            val all = Monitor.history(); if (all.size < 2) return
+            val t0 = all.last().first - 600000; val data = all.filter { it.first >= t0 }; if (data.size < 2) return
             val path = Path()
             data.forEachIndexed { i, pt -> val x = ((pt.first - t0) / 600000.0 * w).toFloat(); if (i == 0) path.moveTo(x, y(pt.second)) else path.lineTo(x, y(pt.second)) }
             p.style = Paint.Style.STROKE; p.strokeWidth = 4f * u; p.strokeJoin = Paint.Join.ROUND
@@ -148,8 +149,7 @@ class MainActivity : Activity() {
         content = FrameLayout(this)
         root.addView(content, vl(0, 0, 1f))
         root.addView(navBar(), vl(px(76f)))
-        views = listOf(driveView(), placeholder("Trends are coming in the next version. The app is already recording everything they need."), alertsView(),
-            placeholder("Trips and the pre-trip check are coming in the next version."), settingsView())
+        views = listOf(driveView(), trendsView(), alertsView(), tripsView(), settingsView())
         setContentView(root)
         show(0)
     }
@@ -177,7 +177,7 @@ class MainActivity : Activity() {
     private fun show(i: Int) {
         tab = i; content.removeAllViews(); content.addView(views[i], FrameLayout.LayoutParams(MATCH, MATCH))
         navItems.forEachIndexed { k, t -> t.setTextColor(if (k == i) AMBER else DIM); t.setBackgroundColor(if (k == i) 0xFF142631.toInt() else BG) }
-        shownEvents = -1; refresh()
+        shownEvents = -1; lastSlow = 0; refresh()
     }
 
     private fun placeholder(msg: String): View = FrameLayout(this).apply { addView(tv(msg, 22f, DIM).apply { gravity = Gravity.CENTER; setPadding(px(60f), 0, px(60f), 0) }, FrameLayout.LayoutParams(MATCH, MATCH)) }
@@ -252,11 +252,152 @@ class MainActivity : Activity() {
         return root
     }
 
+    private lateinit var trendRows: LinearLayout; private lateinit var trendChart: TrendChart; private lateinit var trimBars: TrimBars
+    private lateinit var tripVerdict: TextView; private lateinit var tripChip: TextView; private lateinit var tripChecks: LinearLayout; private lateinit var tripTable: LinearLayout
+    private lateinit var tMonthMiles: TextView; private lateinit var tMonthMpg: TextView; private lateinit var tMonthGal: TextView
+    private var lastSlow = 0L
+
+    /** Coolant over the last 30 minutes, with the 170 to 200 F band. */
+    inner class TrendChart(c: Context) : View(c) {
+        private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        override fun onDraw(cv: Canvas) {
+            val w = width.toFloat(); val hh = height.toFloat(); val l = 52f * u; val top = 6f * u; val ph = hh - 30f * u - top; val pw = w - l
+            fun y(t: Double) = (top + ph - (t - 100) / 120.0 * ph).toFloat().coerceIn(top, top + ph)
+            p.textSize = 14f * u
+            for (v in listOf(120, 160, 200)) {
+                p.style = Paint.Style.STROKE; p.strokeWidth = 1f; p.color = LINE; cv.drawLine(l, y(v.toDouble()), w, y(v.toDouble()), p)
+                p.style = Paint.Style.FILL; p.color = DIM; p.textAlign = Paint.Align.RIGHT; cv.drawText("$v", l - 8f * u, y(v.toDouble()) + 5f * u, p)
+            }
+            p.style = Paint.Style.FILL; p.color = 0x245FD0A0; cv.drawRect(l, y(200.0), w, y(170.0), p)
+            p.color = DIM; p.textAlign = Paint.Align.LEFT; cv.drawText("30 min ago", l, hh - 4f * u, p)
+            p.textAlign = Paint.Align.RIGHT; cv.drawText("Now", w, hh - 4f * u, p)
+            val all = Monitor.history(); if (all.size < 2) return
+            val t0 = all.last().first - 1800000; val path = Path()
+            all.forEachIndexed { i, pt -> val x = (l + (pt.first - t0) / 1800000.0 * pw).toFloat(); if (i == 0) path.moveTo(x, y(pt.second)) else path.lineTo(x, y(pt.second)) }
+            p.style = Paint.Style.STROKE; p.strokeWidth = 4f * u; p.strokeJoin = Paint.Join.ROUND; p.color = AMBER; cv.drawPath(path, p)
+        }
+    }
+
+    /** Net fuel trim (short plus long term) by engine load, with the +10 % watch line. */
+    inner class TrimBars(c: Context) : View(c) {
+        private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        override fun onDraw(cv: Canvas) {
+            val w = width.toFloat(); val hh = height.toFloat(); val labW = 150f * u; val pw = w - labW - 90f * u
+            fun x(v: Double) = (labW + (v + 10) / 30.0 * pw).toFloat()
+            val names = listOf("Load under 20 %", "Load 20 to 40 %", "Load 40 to 60 %", "Load 60 % and up")
+            val rowH = hh / 4
+            p.style = Paint.Style.STROKE; p.strokeWidth = 2f; p.color = LINE; cv.drawLine(x(0.0), 0f, x(0.0), hh, p)
+            p.color = AMBER; p.pathEffect = DashPathEffect(floatArrayOf(8f * u, 6f * u), 0f); cv.drawLine(x(10.0), 0f, x(10.0), hh, p); p.pathEffect = null
+            for (i in 0..3) {
+                val n = Monitor.bucketN[i]; val v = if (n >= 10) Monitor.bucketSum[i] / n else Double.NaN
+                val cy = rowH * i + rowH / 2
+                p.style = Paint.Style.FILL; p.textAlign = Paint.Align.LEFT; p.textSize = 16f * u; p.color = DIM; cv.drawText(names[i], 0f, cy + 6f * u, p)
+                if (v.isNaN()) { cv.drawText("collecting data", x(0.0) + 10f * u, cy + 6f * u, p); continue }
+                p.color = if (Math.abs(v) >= 10) AMBER else 0xFF3FAE86.toInt()
+                cv.drawRoundRect(RectF(minOf(x(0.0), x(v)), cy - 11f * u, maxOf(x(0.0), x(v)), cy + 11f * u), 4f * u, 4f * u, p)
+                p.color = INK; p.textSize = 18f * u; cv.drawText(String.format(Locale.US, "%+.1f %%", v), maxOf(x(0.0), x(v)) + 10f * u, cy + 6f * u, p)
+            }
+        }
+    }
+
+    private fun trackRow(c: Chk): View {
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(View(this).apply { setBackgroundColor(LINE) }, vl(maxOf(1, px(1f))))
+        val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, px(10f), 0, px(10f)) }
+        val t = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        t.addView(tv(c.name, 19f, INK, true)); t.addView(tv(c.detail, 16f, DIM), vl(WRAP, px(4f)))
+        r.addView(t, LinearLayout.LayoutParams(0, WRAP, 1f).apply { setMargins(0, 0, px(10f), 0) })
+        r.addView(chip(when (c.level) { "ok" -> "Normal"; "watch" -> "Watch"; "warn" -> "Warn"; else -> "Info" }, c.level))
+        col.addView(r); return col
+    }
+
+    private fun trendsView(): View {
+        val root = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(px(28f), px(20f), px(28f), px(20f)) }
+        val left = card(); left.addView(tv("What the monitor is tracking", 18f, DIM))
+        trendRows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }; left.addView(trendRows, vl(WRAP, px(8f)))
+        root.addView(left, wl(4f))
+        val right = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val c1 = card(); c1.addView(tv("Coolant over the last 30 minutes", 18f, DIM)); trendChart = TrendChart(this); c1.addView(trendChart, vl(0, px(8f), 1f))
+        val c2 = card(); val t2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        t2.addView(tv("Fuel trim by engine load (short plus long term)", 18f, DIM), LinearLayout.LayoutParams(0, WRAP, 1f)); t2.addView(tv("Watch at +10 %", 15f, AMBER))
+        c2.addView(t2); trimBars = TrimBars(this); c2.addView(trimBars, vl(0, px(10f), 1f))
+        right.addView(c1, vl(0, 0, 330f)); right.addView(c2, vl(0, px(20f), 234f))
+        root.addView(right, wl(8f, px(20f)))
+        return root
+    }
+
+    private fun refreshTrends() {
+        trendChart.invalidate(); trimBars.invalidate()
+        val now = System.currentTimeMillis(); if (now - lastSlow < 2000) return; lastSlow = now
+        trendRows.removeAllViews(); for (c in Monitor.trackedSignals()) trendRows.addView(trackRow(c))
+    }
+
+    private fun tripsView(): View {
+        val root = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(px(28f), px(20f), px(28f), px(20f)) }
+        val left = card(); val hd = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val hl = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }; hl.addView(tv("Before a long trip", 18f, DIM))
+        tripVerdict = tv("--", 34f, INK, true); hl.addView(tripVerdict, vl(WRAP, px(10f)))
+        hd.addView(hl, LinearLayout.LayoutParams(0, WRAP, 1f)); tripChip = chip("", "info"); hd.addView(tripChip)
+        left.addView(hd); tripChecks = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }; left.addView(tripChecks, vl(WRAP, px(12f)))
+        root.addView(left, wl(5f))
+        val right = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val c = card(); c.addView(tv("Recent trips", 18f, DIM)); tripTable = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }; c.addView(tripTable, vl(WRAP, px(8f)))
+        right.addView(c, vl(0, 0, 1f))
+        val tiles = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        fun tile(label: String): TextView {
+            val t = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; background = box(BG, LINE, 12f); setPadding(px(16f), px(14f), px(16f), px(14f)) }
+            val n = tv("--", 30f, INK, true); t.addView(n); t.addView(tv(label, 15f, DIM), vl(WRAP, px(8f)))
+            tiles.addView(t, LinearLayout.LayoutParams(0, WRAP, 1f).apply { setMargins(if (tiles.childCount > 0) px(14f) else 0, 0, 0, 0) }); return n
+        }
+        tMonthMiles = tile("Driven this month"); tMonthMpg = tile("Average, estimated"); tMonthGal = tile("Fuel used, estimated")
+        right.addView(tiles, vl(WRAP, px(20f)))
+        root.addView(right, wl(7f, px(20f)))
+        return root
+    }
+
+    private fun tripRow(cols: List<String>, header: Boolean): View {
+        val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, px(if (header) 6f else 11f), 0, px(if (header) 6f else 11f)) }
+        val wts = listOf(2.4f, 1.2f, 2.6f, 1.3f, 1.3f)
+        cols.forEachIndexed { i, s -> r.addView(tv(s, if (header) 15f else 17f, if (header) DIM else INK, !header && i == 0), LinearLayout.LayoutParams(0, WRAP, wts[i])) }
+        return r
+    }
+
+    private fun refreshTrips() {
+        val now = System.currentTimeMillis(); if (now - lastSlow < 2000) return; lastSlow = now
+        val checks = Monitor.preTrip(); val bad = checks.count { it.level == "watch" || it.level == "warn" }
+        tripVerdict.text = if (bad == 0) "Ready" else "Caution"
+        setChip(tripChip, if (bad == 0) "All clear" else if (bad == 1) "1 item to look at" else "$bad items to look at", if (bad == 0) "ok" else "watch")
+        tripChecks.removeAllViews(); for (c in checks) tripChecks.addView(trackRow(c))
+        tripTable.removeAllViews(); tripTable.addView(tripRow(listOf("Date", "Distance", "City / highway mpg", "Peak coolant", "Alerts"), true))
+        fun mp(mi: Double, ga: Double) = if (ga > 0.02) String.format(Locale.US, "%.1f", mi / ga) else "--"
+        val df = SimpleDateFormat("MMM d, h:mm a", Locale.US)
+        if (Monitor.tripOn) tripTable.addView(tripRow(listOf("Now, in progress", fmt(Monitor.tripMiles, 1) + " mi", mp(Monitor.cityMiles, Monitor.cityGal) + " / " + mp(Monitor.hwyMiles, Monitor.hwyGal), fmt(Monitor.peakF) + " °F", "--"), false))
+        for (o in Monitor.trips().reversed().take(6)) {
+            val a = o.getInt("alerts")
+            tripTable.addView(tripRow(listOf(df.format(Date(o.getLong("start"))), String.format(Locale.US, "%.1f mi", o.getDouble("miles")),
+                mp(o.getDouble("cityMiles"), o.getDouble("cityGal")) + " / " + mp(o.getDouble("hwyMiles"), o.getDouble("hwyGal")), String.format(Locale.US, "%.0f °F", o.getDouble("peakF")), if (a == 0) "None" else "$a"), false))
+        }
+        if (!Monitor.tripOn && Monitor.trips().isEmpty()) tripTable.addView(tv("No trips yet. A trip is saved when the engine stops.", 17f, DIM), vl(WRAP, px(12f)))
+        val mt = Monitor.monthTotals(); tMonthMiles.text = fmt(mt.first, 0) + " mi"; tMonthMpg.text = fmt(mt.third, 1) + " mpg"; tMonthGal.text = fmt(mt.second, 1) + " gal"
+    }
+
+    private fun showEvent(e: Ev) {
+        val t = e.text.lowercase()
+        val hint = when {
+            "fuel trim" in t -> "Check the mass air flow sensor and the air hoses after it, the fuel filter and pressure under load, and any exhaust leak before the front O2 sensor."
+            "coolant" in t -> "When it is safe, stop and let the engine cool. Check the coolant level, the fan and the belts. Do not open the cap while hot."
+            "voltage" in t -> "Check the battery terminals, the drive belt and the alternator."
+            "trouble code" in t -> "Look up the code. Clear it only after the cause is fixed."
+            else -> ""
+        }
+        AlertDialog.Builder(this).setTitle("${e.level}: ${e.text}").setMessage(SimpleDateFormat("MMM d, h:mm:ss a", Locale.US).format(Date(e.t)) + (if (hint.isEmpty()) "" else "\n\nWhat to check: $hint")).setPositiveButton("Close", null).show()
+    }
+
     private fun eventRow(e: Ev): View {
         val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         val c = chip(e.level, e.level); r.addView(c, LinearLayout.LayoutParams(px(84f), WRAP))
         r.addView(tv(e.text, 16f, INK), LinearLayout.LayoutParams(0, WRAP, 1f).apply { setMargins(px(12f), 0, px(12f), 0) })
-        r.addView(tv(ago(e.t), 16f, DIM)); return r
+        r.addView(tv(ago(e.t), 16f, DIM)); r.setOnClickListener { showEvent(e) }; return r
     }
 
     private fun alertsView(): View {
@@ -307,6 +448,8 @@ class MainActivity : Activity() {
         navItems[2].text = if (n > 0) "Alerts ($n)" else "Alerts"
         when (tab) {
             0 -> refreshDrive()
+            1 -> refreshTrends()
+            3 -> refreshTrips()
             2 -> if (shownEvents != m.events.size) { shownEvents = m.events.size; alertsList.removeAllViews(); if (m.events.isEmpty()) alertsList.addView(tv("No events yet.", 20f, DIM)); for (e in m.events.reversed()) alertsList.addView(eventRow(e), vl(WRAP, px(16f))) }
             4 -> diag.text = report()
         }
@@ -397,7 +540,7 @@ class MainActivity : Activity() {
         val up = if (s.startedAt > 0 && s.state != "Stopped") (now - s.startedAt) / 1000 else 0
         val age = if (s.lastOkAt > 0) (now - s.lastOkAt) / 1000.0 else -1.0
         return buildString {
-            append("OBD Monitor v1.0\nState: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")} (${prefs.getString("mode", "ble")})  ${s.adapter}\nProtocol: ${s.protocol}   PIDs: ${s.pids}   Auto BT: ${if (prefs.getBoolean("autoBt", true)) "on" else "off"}\n")
+            append("OBD Monitor v1.1\nState: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")} (${prefs.getString("mode", "ble")})  ${s.adapter}\nProtocol: ${s.protocol}   PIDs: ${s.pids}   Auto BT: ${if (prefs.getBoolean("autoBt", true)) "on" else "off"}\n")
             append("Service up: ${up / 60} min ${up % 60} s   unexpected restarts: ${s.restarts}\n")
             append("Reads per second: ${"%.1f".format(s.rate)}   avg reply: ${s.avgMs} ms\n")
             append("Requests: ${s.req}   failed: ${s.fail}\nLink drops: ${s.drops}   longest gap: ${"%.1f".format(s.maxGap / 1000.0)} s   last outage: ${"%.1f".format(s.lastOutage)} s\n")
