@@ -29,7 +29,9 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import java.io.File
 import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -405,6 +407,16 @@ class MainActivity : Activity() {
         sv.addView(alertsList); return sv
     }
 
+    private fun uploadSetup() {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(20f), px(10f), px(20f), 0) }
+        val repo = EditText(this).apply { hint = "owner/private-repo-name"; setText(prefs.getString("up_repo", "")); setSingleLine() }
+        val tok = EditText(this).apply { hint = "token (github_pat_...)"; setSingleLine(); if (!prefs.getString("up_token", "").isNullOrBlank()) setText(prefs.getString("up_token", "")) }
+        box.addView(repo); box.addView(tok)
+        AlertDialog.Builder(this).setTitle("Log upload (use a PRIVATE repo)").setView(box)
+            .setPositiveButton("Save") { _, _ -> prefs.edit().putString("up_repo", repo.text.toString().trim()).putString("up_token", tok.text.toString().trim()).apply(); Uploader.status = "Saved. Waiting for internet" }
+            .setNegativeButton("Cancel", null).show()
+    }
+
     private fun settingsView(): View {
         val sv = ScrollView(this); val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(28f), px(20f), px(28f), px(20f)) }
         fun btn(t: String, f: () -> Unit) { col.addView(Button(this).apply { text = t; setOnClickListener { f() } }) }
@@ -417,6 +429,8 @@ class MainActivity : Activity() {
         btn("Auto re-enable Bluetooth on/off") { val v = !prefs.getBoolean("autoBt", true); prefs.edit().putBoolean("autoBt", v).apply(); toast("Auto re-enable Bluetooth " + if (v) "on" else "off") }
         btn("I filled the tank (reset fuel estimate)") { AlertDialog.Builder(this).setTitle("Tank filled to the pump click?").setMessage("This resets the fuel estimate to a full 25 gallons.").setPositiveButton("Yes") { _, _ -> Monitor.filled() }.setNegativeButton("Cancel", null).show() }
         btn("Save logs to Downloads") { exportLogs() }
+        btn("Upload setup (repo and token)") { uploadSetup() }
+        btn("Upload logs now") { Uploader.runAsync(this, prefs, File(getExternalFilesDir(null), "logs")); Toast.makeText(this, Uploader.status, Toast.LENGTH_SHORT).show() }
         diag = tv("", 16f, DIM).apply { typeface = Typeface.MONOSPACE }; col.addView(diag, vl(WRAP, px(16f)))
         sv.addView(col); return sv
     }
@@ -540,7 +554,7 @@ class MainActivity : Activity() {
         val up = if (s.startedAt > 0 && s.state != "Stopped") (now - s.startedAt) / 1000 else 0
         val age = if (s.lastOkAt > 0) (now - s.lastOkAt) / 1000.0 else -1.0
         return buildString {
-            append("OBD Monitor v1.1\nState: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")} (${prefs.getString("mode", "ble")})  ${s.adapter}\nProtocol: ${s.protocol}   PIDs: ${s.pids}   Auto BT: ${if (prefs.getBoolean("autoBt", true)) "on" else "off"}\n")
+            append("OBD Monitor v1.2\nUpload: ${Uploader.status}\nState: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")} (${prefs.getString("mode", "ble")})  ${s.adapter}\nProtocol: ${s.protocol}   PIDs: ${s.pids}   Auto BT: ${if (prefs.getBoolean("autoBt", true)) "on" else "off"}\n")
             append("Service up: ${up / 60} min ${up % 60} s   unexpected restarts: ${s.restarts}\n")
             append("Reads per second: ${"%.1f".format(s.rate)}   avg reply: ${s.avgMs} ms\n")
             append("Requests: ${s.req}   failed: ${s.fail}\nLink drops: ${s.drops}   longest gap: ${"%.1f".format(s.maxGap / 1000.0)} s   last outage: ${"%.1f".format(s.lastOutage)} s\n")

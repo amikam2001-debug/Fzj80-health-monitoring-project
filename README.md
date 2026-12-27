@@ -25,3 +25,6 @@ v0.7: button to switch the Bluetooth auto re-enable on/off (for call-audio tests
 v1.0: new Drive screen (coolant, load, intake temperature, fuel economy and fuel estimate, battery, fuel trim, events), first alert rules, Alerts list, Settings with the old controls. Trends and Trips are placeholders.
 
 v1.1: Trends and Trips tabs, saved trips, pre-trip check, trouble-code reading every 60 s, net fuel trim alert, tap an event for details.
+
+## v1.2: automatic log upload
+Settings > "Upload setup" takes a repo (`owner/name`) and a fine-grained token. Use a separate PRIVATE repo for logs and a token limited to that repo with Contents: Read and write only. They are stored in the app's private storage, never in the APK or in this repo. While the unit has working internet (for example the phone hotspot), the app uploads new log lines every 2 minutes as gzip chunks under `logs/`. Upload needs internet, so it will usually only work when CarPlay is off.
