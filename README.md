@@ -28,3 +28,6 @@ v1.1: Trends and Trips tabs, saved trips, pre-trip check, trouble-code reading e
 
 ## v1.2: automatic log upload
 Settings > "Upload setup" takes a repo (`owner/name`) and a fine-grained token. Use a separate PRIVATE repo for logs and a token limited to that repo with Contents: Read and write only. They are stored in the app's private storage, never in the APK or in this repo. While the unit has working internet (for example the phone hotspot), the app uploads new log lines every 2 minutes as gzip chunks under `logs/`. Upload needs internet, so it will usually only work when CarPlay is off.
+
+## v1.3: updates
+Each build is signed with a fixed key (GitHub secrets KEYSTORE_B64 and KEYSTORE_PASSWORD) and published as a release named build-N. The app checks the releases every 2 hours when online and offers a one-tap install.
