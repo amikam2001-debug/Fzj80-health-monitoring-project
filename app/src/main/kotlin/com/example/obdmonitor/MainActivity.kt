@@ -407,6 +407,20 @@ class MainActivity : Activity() {
         sv.addView(alertsList); return sv
     }
 
+    override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+        super.onActivityResult(req, res, data)
+        if (req != 4711 || res != RESULT_OK) return
+        val uri = data?.data ?: return
+        try {
+            val lines = contentResolver.openInputStream(uri)!!.bufferedReader().use { it.readText() }.lines().map { it.trim() }.filter { it.isNotEmpty() }
+            val repo = lines.getOrNull(0) ?: ""; val tok = lines.getOrNull(1) ?: ""
+            if (!repo.contains("/") || tok.length < 20) { Toast.makeText(this, "File must have 2 lines: owner/repo, then the token", Toast.LENGTH_LONG).show(); return }
+            prefs.edit().putString("up_repo", repo).putString("up_token", tok).apply()
+            Uploader.status = "Saved from file. Waiting for internet"
+            Toast.makeText(this, "Upload setup saved for $repo. You can delete the file from the stick.", Toast.LENGTH_LONG).show()
+        } catch (e: Exception) { Toast.makeText(this, "Could not read that file", Toast.LENGTH_LONG).show() }
+    }
+
     private fun uploadSetup() {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(20f), px(10f), px(20f), 0) }
         val repo = EditText(this).apply { hint = "owner/private-repo-name"; setText(prefs.getString("up_repo", "")); setSingleLine() }
@@ -430,6 +444,7 @@ class MainActivity : Activity() {
         btn("I filled the tank (reset fuel estimate)") { AlertDialog.Builder(this).setTitle("Tank filled to the pump click?").setMessage("This resets the fuel estimate to a full 25 gallons.").setPositiveButton("Yes") { _, _ -> Monitor.filled() }.setNegativeButton("Cancel", null).show() }
         btn("Save logs to Downloads") { exportLogs() }
         btn("Upload setup (repo and token)") { uploadSetup() }
+        btn("Upload setup from a file (USB stick)") { try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 4711) } catch (e: Exception) { Toast.makeText(this, "No file picker on this unit", Toast.LENGTH_LONG).show() } }
         btn("Check for app update / install") { if (Updater.readyFile != null) { if (!Updater.install(this)) Toast.makeText(this, "Allow installs from this app, then tap again", Toast.LENGTH_LONG).show() } else { Updater.checkAsync(this, prefs, true); Toast.makeText(this, "Checking... see Diagnostics", Toast.LENGTH_SHORT).show() } }
         btn("Upload logs now") { Uploader.runAsync(this, prefs, File(getExternalFilesDir(null), "logs")); Toast.makeText(this, Uploader.status, Toast.LENGTH_SHORT).show() }
         diag = tv("", 16f, DIM).apply { typeface = Typeface.MONOSPACE }; col.addView(diag, vl(WRAP, px(16f)))
@@ -562,7 +577,7 @@ class MainActivity : Activity() {
         val up = if (s.startedAt > 0 && s.state != "Stopped") (now - s.startedAt) / 1000 else 0
         val age = if (s.lastOkAt > 0) (now - s.lastOkAt) / 1000.0 else -1.0
         return buildString {
-            append("OBD Monitor v1.3\nUpload: ${Uploader.status}\nUpdate: ${Updater.status}\nState: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")} (${prefs.getString("mode", "ble")})  ${s.adapter}\nProtocol: ${s.protocol}   PIDs: ${s.pids}   Auto BT: ${if (prefs.getBoolean("autoBt", true)) "on" else "off"}\n")
+            append("OBD Monitor v1.4\nUpload: ${Uploader.status}\nUpdate: ${Updater.status}\nState: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")} (${prefs.getString("mode", "ble")})  ${s.adapter}\nProtocol: ${s.protocol}   PIDs: ${s.pids}   Auto BT: ${if (prefs.getBoolean("autoBt", true)) "on" else "off"}\n")
             append("Service up: ${up / 60} min ${up % 60} s   unexpected restarts: ${s.restarts}\n")
             append("Reads per second: ${"%.1f".format(s.rate)}   avg reply: ${s.avgMs} ms\n")
             append("Requests: ${s.req}   failed: ${s.fail}\nLink drops: ${s.drops}   longest gap: ${"%.1f".format(s.maxGap / 1000.0)} s   last outage: ${"%.1f".format(s.lastOutage)} s\n")
