@@ -19,3 +19,5 @@ v0.4: logs raw adapter replies for init and failures, resets the adapter (ATZ) a
 v0.5: logs the adapter voltage (volt lines) at connect and every 30 s, resets the adapter (ATZ) on every classic reconnect.
 
 v0.6: switches the unit's Bluetooth back on after the unit turns it off (targetSdk 32 so enable() is allowed), backs off when the adapter is contested, ATZ only after failed connects.
+
+v0.7: button to switch the Bluetooth auto re-enable on/off (for call-audio tests), ATZ after the first failed connect, no re-enable attempts after 3 minutes without data.
