@@ -7,47 +7,332 @@ import android.app.AlertDialog
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Canvas
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private const val BG = 0xFF0E1A22.toInt()
+private const val CARD = 0xFF15252F.toInt()
+private const val LINE = 0xFF2B4452.toInt()
+private const val INK = 0xFFE9F1F3.toInt()
+private const val DIM = 0xFF9AB3BE.toInt()
+private const val AMBER = 0xFFF2B84B.toInt()
+private const val GREEN = 0xFF6FDCAE.toInt()
+private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
 
 @SuppressLint("MissingPermission")
 class MainActivity : Activity() {
     private val h = Handler(Looper.getMainLooper())
-    private lateinit var tv: TextView
     private val prefs by lazy { getSharedPreferences("obd", MODE_PRIVATE) }
-    private val tick = object : Runnable { override fun run() { tv.text = report(); h.postDelayed(this, 1000) } }
+    private var u = 1f
+    private var tab = 0
+    private lateinit var content: FrameLayout
+    private lateinit var navItems: List<TextView>
+    private lateinit var hdrChip: TextView; private lateinit var hdrAdapter: TextView; private lateinit var hdrDot: View
+    private lateinit var views: List<View>
+    private lateinit var dCoolNum: TextView; private lateinit var dCoolChip: TextView; private lateinit var zone: ZoneBar; private lateinit var spark: Spark
+    private lateinit var dLoad: TextView; private lateinit var dLoadNote: TextView; private lateinit var dIat: TextView; private lateinit var dIatNote: TextView
+    private lateinit var dMpg: TextView; private lateinit var dTrip: TextView; private lateinit var dCity: TextView; private lateinit var dHwy: TextView
+    private lateinit var dFuel: TextView; private lateinit var dFuelFill: View; private lateinit var dFuelRest: View; private lateinit var dRange: TextView
+    private lateinit var dBatt: TextView; private lateinit var dBattNote: TextView
+    private lateinit var dStft: TextView; private lateinit var dLtft: TextView; private lateinit var dTrimNote: TextView
+    private lateinit var dEvents: LinearLayout; private lateinit var alertsList: LinearLayout; private lateinit var diag: TextView
+    private var shownEvents = -1
+
+    private fun px(x: Float) = (x * u).toInt()
+    private fun tv(s: String, size: Float, color: Int = INK, bold: Boolean = false) = TextView(this).apply {
+        text = s; setTextSize(TypedValue.COMPLEX_UNIT_PX, size * u); setTextColor(color); includeFontPadding = false
+        if (bold) typeface = Typeface.DEFAULT_BOLD
+    }
+    private fun box(color: Int, stroke: Int, radius: Float) = GradientDrawable().apply {
+        setColor(color); cornerRadius = radius * u; if (stroke != 0) setStroke(maxOf(1, px(1f)), stroke)
+    }
+    private fun card() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; background = box(CARD, LINE, 16f); setPadding(px(22f), px(22f), px(22f), px(22f)) }
+    private fun wl(weight: Float, left: Int = 0) = LinearLayout.LayoutParams(0, MATCH, weight).apply { setMargins(left, 0, 0, 0) }
+    private fun vl(h: Int, top: Int = 0, weight: Float = 0f) = LinearLayout.LayoutParams(MATCH, h, weight).apply { setMargins(0, top, 0, 0) }
+    private fun fmt(d: Double, dec: Int = 0, plus: Boolean = false) = if (d.isNaN()) "--" else String.format(Locale.US, if (plus) "%+.${dec}f" else "%.${dec}f", d)
+    private fun ago(t: Long): String { val s = (System.currentTimeMillis() - t) / 1000; return if (s < 60) "just now" else if (s < 3600) "${s / 60} min ago" else "${s / 3600} h ago" }
+
+    private fun setChip(c: TextView, label: String, level: String) {
+        val (bg, fg, st) = when (level.lowercase()) {
+            "ok" -> Triple(0xFF12302A.toInt(), 0xFF6FDCAE.toInt(), 0xFF2F8A69.toInt())
+            "watch" -> Triple(0xFF2D2610.toInt(), 0xFFF2B84B.toInt(), 0xFFA87A1C.toInt())
+            "warn" -> Triple(0xFF3A2212.toInt(), 0xFFFF9A5B.toInt(), 0xFFB5602B.toInt())
+            "critical" -> Triple(0xFF3B1512.toInt(), 0xFFFF7A6B.toInt(), 0xFFC9473A.toInt())
+            else -> Triple(0xFF122B3D.toInt(), 0xFF8FCAF5.toInt(), 0xFF2F6F9F.toInt())
+        }
+        c.text = label; c.setTextColor(fg); c.background = box(bg, st, 999f)
+        c.setPadding(px(14f), px(5f), px(14f), px(5f)); c.gravity = Gravity.CENTER
+    }
+    private fun chip(label: String, level: String) = tv(label, 15f, INK, true).also { setChip(it, label, level) }
+
+    /** Coolant range bar: blue, green, amber, red over 100 to 260 F, with a marker. */
+    inner class ZoneBar(c: Context) : View(c) {
+        var tF = Double.NaN
+        private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        override fun onDraw(cv: Canvas) {
+            val w = width.toFloat(); val top = 14f * u; val bar = 12f * u
+            val clip = Path().apply { addRoundRect(RectF(0f, top, w, top + bar), bar / 2, bar / 2, Path.Direction.CW) }
+            cv.save(); cv.clipPath(clip)
+            var x0 = 0f
+            for ((frac, col) in listOf(0.4375f to 0xFF2F6F9F.toInt(), 0.625f to 0xFF3FAE86.toInt(), 0.75f to 0xFFD9A032.toInt(), 1f to 0xFFC9473A.toInt())) {
+                p.color = col; cv.drawRect(x0, top, w * frac, top + bar, p); x0 = w * frac
+            }
+            cv.restore()
+            if (!tF.isNaN()) {
+                val x = w * ((tF - 100) / 160).coerceIn(0.0, 1.0).toFloat()
+                p.color = INK; cv.drawPath(Path().apply { moveTo(x - 7 * u, 0f); lineTo(x + 7 * u, 0f); lineTo(x, 12 * u); close() }, p)
+            }
+            p.color = DIM; p.textSize = 14f * u
+            val y = top + bar + 20f * u
+            p.textAlign = Paint.Align.LEFT; cv.drawText("100", 0f, y, p)
+            p.textAlign = Paint.Align.CENTER
+            cv.drawText("170", w * 0.4375f, y, p); cv.drawText("200", w * 0.625f, y, p); cv.drawText("220", w * 0.75f, y, p)
+            p.textAlign = Paint.Align.RIGHT; cv.drawText("260", w, y, p)
+        }
+    }
+
+    /** Coolant over the last 10 minutes. */
+    inner class Spark(c: Context) : View(c) {
+        private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        override fun onDraw(cv: Canvas) {
+            val w = width.toFloat(); val hh = height.toFloat()
+            fun y(t: Double) = (hh - (t - 120) / 100.0 * hh).toFloat().coerceIn(3f, hh - 3f)
+            p.style = Paint.Style.FILL; p.color = 0x245FD0A0; cv.drawRect(0f, y(200.0), w, y(170.0), p)
+            val data = Monitor.history(); if (data.size < 2) return
+            val t0 = data.last().first - 600000
+            val path = Path()
+            data.forEachIndexed { i, pt -> val x = ((pt.first - t0) / 600000.0 * w).toFloat(); if (i == 0) path.moveTo(x, y(pt.second)) else path.lineTo(x, y(pt.second)) }
+            p.style = Paint.Style.STROKE; p.strokeWidth = 4f * u; p.strokeJoin = Paint.Join.ROUND
+            p.shader = LinearGradient(0f, 0f, w, 0f, 0xFF5AA9E6.toInt(), 0xFF5FD0A0.toInt(), Shader.TileMode.CLAMP)
+            cv.drawPath(path, p); p.shader = null
+        }
+    }
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 32, 32, 32) }
-        fun btn(t: String, f: () -> Unit) { box.addView(Button(this).apply { text = t; setOnClickListener { f() } }) }
+        val dm = resources.displayMetrics
+        val sbId = resources.getIdentifier("status_bar_height", "dimen", "android")
+        val sb = if (sbId > 0) resources.getDimensionPixelSize(sbId) else 0
+        u = minOf(dm.widthPixels / 1280f, (dm.heightPixels - sb) / 768f)
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(BG) }
+        root.addView(headerBar(), vl(px(68f)))
+        content = FrameLayout(this)
+        root.addView(content, vl(0, 0, 1f))
+        root.addView(navBar(), vl(px(76f)))
+        views = listOf(driveView(), placeholder("Trends are coming in the next version. The app is already recording everything they need."), alertsView(),
+            placeholder("Trips and the pre-trip check are coming in the next version."), settingsView())
+        setContentView(root)
+        show(0)
+    }
+
+    private fun headerBar(): View {
+        val hb = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(px(28f), 0, px(28f), 0); setBackgroundColor(BG) }
+        hb.addView(tv("FZJ80 Health", 22f, INK, true), LinearLayout.LayoutParams(0, WRAP, 1f))
+        hdrChip = tv("", 18f, INK, true); hb.addView(hdrChip, LinearLayout.LayoutParams(WRAP, WRAP))
+        val right = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL or Gravity.END }
+        hdrDot = View(this); right.addView(hdrDot, LinearLayout.LayoutParams(px(10f), px(10f)).apply { setMargins(0, 0, px(10f), 0) })
+        hdrAdapter = tv("", 16f, DIM); right.addView(hdrAdapter)
+        hb.addView(right, LinearLayout.LayoutParams(0, WRAP, 1f))
+        return hb
+    }
+
+    private fun navBar(): View {
+        val n = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setBackgroundColor(BG) }
+        navItems = listOf("Drive", "Trends", "Alerts", "Trips", "Settings").mapIndexed { i, s ->
+            tv(s, 19f, DIM, true).apply { gravity = Gravity.CENTER; setOnClickListener { show(i) } }
+        }
+        navItems.forEach { n.addView(it, LinearLayout.LayoutParams(0, MATCH, 1f)) }
+        return n
+    }
+
+    private fun show(i: Int) {
+        tab = i; content.removeAllViews(); content.addView(views[i], FrameLayout.LayoutParams(MATCH, MATCH))
+        navItems.forEachIndexed { k, t -> t.setTextColor(if (k == i) AMBER else DIM); t.setBackgroundColor(if (k == i) 0xFF142631.toInt() else BG) }
+        shownEvents = -1; refresh()
+    }
+
+    private fun placeholder(msg: String): View = FrameLayout(this).apply { addView(tv(msg, 22f, DIM).apply { gravity = Gravity.CENTER; setPadding(px(60f), 0, px(60f), 0) }, FrameLayout.LayoutParams(MATCH, MATCH)) }
+
+    private fun driveView(): View {
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(28f), px(20f), px(28f), px(20f)) }
+        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        root.addView(row1, vl(0, 0, 360f)); root.addView(row2, vl(0, px(20f), 204f))
+        val g = px(20f)
+        // coolant
+        val c1 = card()
+        val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        top.addView(tv("Coolant temperature", 18f, DIM), LinearLayout.LayoutParams(0, WRAP, 1f)); dCoolChip = chip("--", "info"); top.addView(dCoolChip)
+        c1.addView(top)
+        val nr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.BOTTOM }
+        dCoolNum = tv("--", 88f, INK, true); nr.addView(dCoolNum); nr.addView(tv("°F", 24f, DIM).apply { setPadding(px(8f), 0, 0, px(8f)) })
+        c1.addView(nr, vl(WRAP, px(14f)))
+        zone = ZoneBar(this); c1.addView(zone, vl(px(46f), px(12f)))
+        spark = Spark(this); c1.addView(spark, vl(0, px(10f), 1f))
+        val cap = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        cap.addView(tv("10 min ago", 15f, DIM), LinearLayout.LayoutParams(0, WRAP, 1f)); cap.addView(tv("Shaded: 170 to 200 °F", 15f, DIM).apply { gravity = Gravity.CENTER }, LinearLayout.LayoutParams(0, WRAP, 1.4f)); cap.addView(tv("Now", 15f, DIM).apply { gravity = Gravity.END }, LinearLayout.LayoutParams(0, WRAP, 1f))
+        c1.addView(cap, vl(WRAP, px(8f)))
+        row1.addView(c1, wl(5f))
+        // load and intake temperature
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun small(label: String, unit: String): Triple<TextView, TextView, LinearLayout> {
+            val c = card(); c.addView(tv(label, 18f, DIM))
+            val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.BOTTOM }
+            val n = tv("--", 60f, INK, true); r.addView(n); r.addView(tv(unit, 24f, DIM).apply { setPadding(px(8f), 0, 0, px(6f)) })
+            c.addView(r, vl(WRAP, px(10f))); val note = tv("", 17f, GREEN); c.addView(note, vl(WRAP, px(8f)))
+            return Triple(n, note, c)
+        }
+        val a = small("Engine load", "%"); dLoad = a.first; dLoadNote = a.second
+        val b2 = small("Intake air temperature", "°F"); dIat = b2.first; dIatNote = b2.second
+        col.addView(a.third, vl(0, 0, 1f)); col.addView(b2.third, vl(0, g, 1f))
+        row1.addView(col, wl(3f, g))
+        // fuel economy
+        val c3 = card(); c3.addView(tv("Fuel economy", 18f, DIM))
+        val mr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.BOTTOM }
+        dMpg = tv("--", 76f, INK, true); mr.addView(dMpg); mr.addView(tv("mpg now", 24f, DIM).apply { setPadding(px(8f), 0, 0, px(8f)) })
+        c3.addView(mr, vl(WRAP, px(12f)))
+        val stats = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        fun stat(label: String): TextView { val s = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }; val n = tv("--", 40f, INK, true); s.addView(n); s.addView(tv(label, 17f, DIM), vl(WRAP, px(6f))); stats.addView(s, LinearLayout.LayoutParams(0, WRAP, 1f)); return n }
+        dTrip = stat("Trip"); dCity = stat("City"); dHwy = stat("Highway")
+        c3.addView(stats, vl(WRAP, px(14f)))
+        val fr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        fr.addView(tv("Fuel left (estimate)", 17f, INK), LinearLayout.LayoutParams(0, WRAP, 1f)); dFuel = tv("--", 17f, INK, true); fr.addView(dFuel)
+        c3.addView(fr, vl(WRAP, px(14f)))
+        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; background = box(BG, 0, 6f) }
+        dFuelFill = View(this).apply { background = box(AMBER, 0, 6f) }; dFuelRest = View(this)
+        bar.addView(dFuelFill, LinearLayout.LayoutParams(0, MATCH, 0.7f)); bar.addView(dFuelRest, LinearLayout.LayoutParams(0, MATCH, 0.3f))
+        c3.addView(bar, vl(px(12f), px(10f)))
+        dRange = tv("", 15f, DIM); c3.addView(dRange, vl(WRAP, px(8f)))
+        row1.addView(c3, wl(4f, g))
+        // battery
+        val c4 = card(); c4.addView(tv("Battery and charging", 18f, DIM))
+        val br = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.BOTTOM }
+        dBatt = tv("--", 60f, INK, true); br.addView(dBatt); br.addView(tv("V", 24f, DIM).apply { setPadding(px(8f), 0, 0, px(6f)) })
+        c4.addView(br, vl(WRAP, px(12f))); dBattNote = tv("", 17f, GREEN); c4.addView(dBattNote, vl(WRAP, px(12f)))
+        row2.addView(c4, wl(3f))
+        // fuel trim
+        val c5 = card(); c5.addView(tv("Fuel trim", 18f, DIM))
+        fun trimRow(label: String): TextView { val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }; r.addView(tv(label, 18f, INK), LinearLayout.LayoutParams(0, WRAP, 1f)); val n = tv("--", 36f, INK, true); r.addView(n); c5.addView(r, vl(WRAP, px(12f))); return n }
+        dStft = trimRow("Short-term"); dLtft = trimRow("Long-term")
+        dTrimNote = tv("", 18f, AMBER); c5.addView(dTrimNote, vl(WRAP, px(12f)))
+        row2.addView(c5, wl(3f, g))
+        // events
+        val c6 = card(); c6.addView(tv("Latest events", 18f, DIM)); dEvents = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        c6.addView(dEvents, vl(WRAP, px(10f)))
+        row2.addView(c6, wl(6f, g))
+        return root
+    }
+
+    private fun eventRow(e: Ev): View {
+        val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val c = chip(e.level, e.level); r.addView(c, LinearLayout.LayoutParams(px(84f), WRAP))
+        r.addView(tv(e.text, 16f, INK), LinearLayout.LayoutParams(0, WRAP, 1f).apply { setMargins(px(12f), 0, px(12f), 0) })
+        r.addView(tv(ago(e.t), 16f, DIM)); return r
+    }
+
+    private fun alertsView(): View {
+        val sv = ScrollView(this); alertsList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(28f), px(20f), px(28f), px(20f)) }
+        sv.addView(alertsList); return sv
+    }
+
+    private fun settingsView(): View {
+        val sv = ScrollView(this); val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(28f), px(20f), px(28f), px(20f)) }
+        fun btn(t: String, f: () -> Unit) { col.addView(Button(this).apply { text = t; setOnClickListener { f() } }) }
         btn("1. Choose adapter") { choose() }
-        btn("2. Start monitoring") { if (perms()) startForegroundService(Intent(this, ObdService::class.java)) }
-        btn("Stop") { stopService(Intent(this, ObdService::class.java)) }
+        btn("2. Start monitoring") { prefs.edit().putBoolean("userStopped", false).apply(); if (perms()) startForegroundService(Intent(this, ObdService::class.java)) }
+        btn("Stop monitoring") { prefs.edit().putBoolean("userStopped", true).apply(); stopService(Intent(this, ObdService::class.java)) }
         btn("Allow background running") { startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))) }
         btn("Floating status on/off") { overlayToggle() }
         btn("Fast mode on/off (next connect)") { val v = !prefs.getBoolean("fast", true); prefs.edit().putBoolean("fast", v).apply(); toast("Fast mode " + if (v) "on" else "off") }
         btn("Auto re-enable Bluetooth on/off") { val v = !prefs.getBoolean("autoBt", true); prefs.edit().putBoolean("autoBt", v).apply(); toast("Auto re-enable Bluetooth " + if (v) "on" else "off") }
+        btn("I filled the tank (reset fuel estimate)") { AlertDialog.Builder(this).setTitle("Tank filled to the pump click?").setMessage("This resets the fuel estimate to a full 25 gallons.").setPositiveButton("Yes") { _, _ -> Monitor.filled() }.setNegativeButton("Cancel", null).show() }
         btn("Save logs to Downloads") { exportLogs() }
-        tv = TextView(this).apply { textSize = 16f; typeface = Typeface.MONOSPACE }
-        box.addView(tv)
-        setContentView(ScrollView(this).apply { addView(box) })
+        diag = tv("", 16f, DIM).apply { typeface = Typeface.MONOSPACE }; col.addView(diag, vl(WRAP, px(16f)))
+        sv.addView(col); return sv
     }
 
-    override fun onResume() { super.onResume(); h.post(tick) }
+    private val tick = object : Runnable { override fun run() { refresh(); h.postDelayed(this, 500) } }
+
+    override fun onResume() {
+        super.onResume(); h.post(tick)
+        // start monitoring on its own once an adapter is chosen, unless it was stopped on purpose
+        if (prefs.getString("addr", null) != null && Stat.state == "Stopped" && !prefs.getBoolean("userStopped", false) && hasPerms())
+            startForegroundService(Intent(this, ObdService::class.java))
+    }
     override fun onPause() { super.onPause(); h.removeCallbacks(tick) }
+
+    private fun hasPerms(): Boolean {
+        val need = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= 31) { need += Manifest.permission.BLUETOOTH_CONNECT; need += Manifest.permission.BLUETOOTH_SCAN } else need += Manifest.permission.ACCESS_FINE_LOCATION
+        return need.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+    }
+
+    private fun refresh() {
+        val m = Monitor
+        // header
+        val w = m.worst(); val n = m.activeCount()
+        if (w == "") setChip(hdrChip, "All normal", "ok") else setChip(hdrChip, "$w: $n item" + if (n > 1) "s" else "", w)
+        val good = Stat.state == "Monitoring"
+        hdrDot.background = box(if (good) 0xFF5FD0A0.toInt() else if (Stat.state == "Stopped") 0xFF6B8794.toInt() else AMBER, 0, 99f)
+        hdrAdapter.text = (if (good) "Adapter connected, ${fmt(Stat.rate, 1)} reads per second" else Stat.state) + "   " + SimpleDateFormat("h:mm a", Locale.US).format(Date())
+        navItems[2].text = if (n > 0) "Alerts ($n)" else "Alerts"
+        when (tab) {
+            0 -> refreshDrive()
+            2 -> if (shownEvents != m.events.size) { shownEvents = m.events.size; alertsList.removeAllViews(); if (m.events.isEmpty()) alertsList.addView(tv("No events yet.", 20f, DIM)); for (e in m.events.reversed()) alertsList.addView(eventRow(e), vl(WRAP, px(16f))) }
+            4 -> diag.text = report()
+        }
+    }
+
+    private fun refreshDrive() {
+        val m = Monitor; val t = m.coolantF
+        dCoolNum.text = fmt(t); zone.tF = t; zone.invalidate(); spark.invalidate()
+        when { t.isNaN() -> setChip(dCoolChip, "Waiting", "info"); t < 160 -> setChip(dCoolChip, "Warming up", "info"); t < 205 -> setChip(dCoolChip, "Normal range", "ok")
+            t < 220 -> setChip(dCoolChip, "Running warm", "watch"); else -> setChip(dCoolChip, "Too hot", "critical") }
+        dLoad.text = fmt(m.load); dLoadNote.text = if (m.load.isNaN()) "" else if (m.load < 30) "Light load" else if (m.load < 60) "Moderate load" else "Heavy load"
+        dIat.text = fmt(m.iatF); dIatNote.text = if (m.iatF.isNaN()) "" else if (m.iatF < 90) "Cool" else if (m.iatF < 130) "Warm, normal" else "Hot"
+        dMpg.text = fmt(m.instMpg, 1); dTrip.text = fmt(m.tripMpg(), 1); dCity.text = fmt(m.cityMpg(), 1); dHwy.text = fmt(m.hwyMpg(), 1)
+        val left = m.fuelLeft(); dFuel.text = "${fmt(left, 1)} of 25 gal"
+        (dFuelFill.layoutParams as LinearLayout.LayoutParams).weight = (left / Monitor.TANK).toFloat().coerceIn(0.01f, 1f)
+        (dFuelRest.layoutParams as LinearLayout.LayoutParams).weight = (1f - (left / Monitor.TANK).toFloat()).coerceIn(0.001f, 1f); dFuelFill.requestLayout()
+        dRange.text = "About ${fmt(m.rangeMiles())} miles at recent mpg, plus or minus 10 %"
+        dBatt.text = fmt(m.volts, 1)
+        dBattNote.text = if (m.volts.isNaN()) "" else if (m.volts >= 13.2 && m.volts <= 15.0) "Charging normal" else if (m.rpm > 500) "Check charging" else "Engine off"
+        dBattNote.setTextColor(if (!m.volts.isNaN() && m.rpm > 500 && (m.volts < 13.2 || m.volts > 15.0)) AMBER else GREEN)
+        dStft.text = fmt(m.stft, 1, true) + " %"; dLtft.text = fmt(m.ltft, 1, true) + " %"
+        val lm = m.ltftLoaded(); dTrimNote.text = if (lm.isNaN()) "Under load: collecting data" else "Under load: ${fmt(lm, 0, true)} %"
+        dTrimNote.setTextColor(if (!lm.isNaN() && lm >= 10) AMBER else DIM)
+        dEvents.removeAllViews(); for (e in m.events.reversed().take(3)) dEvents.addView(eventRow(e), vl(WRAP, px(10f)))
+        if (m.events.isEmpty()) dEvents.addView(tv("No events yet.", 17f, DIM))
+    }
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
 
@@ -112,7 +397,7 @@ class MainActivity : Activity() {
         val up = if (s.startedAt > 0 && s.state != "Stopped") (now - s.startedAt) / 1000 else 0
         val age = if (s.lastOkAt > 0) (now - s.lastOkAt) / 1000.0 else -1.0
         return buildString {
-            append("OBD Monitor v0.7\nState: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")} (${prefs.getString("mode", "ble")})  ${s.adapter}\nProtocol: ${s.protocol}   PIDs: ${s.pids}   Auto BT: ${if (prefs.getBoolean("autoBt", true)) "on" else "off"}\n")
+            append("OBD Monitor v1.0\nState: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")} (${prefs.getString("mode", "ble")})  ${s.adapter}\nProtocol: ${s.protocol}   PIDs: ${s.pids}   Auto BT: ${if (prefs.getBoolean("autoBt", true)) "on" else "off"}\n")
             append("Service up: ${up / 60} min ${up % 60} s   unexpected restarts: ${s.restarts}\n")
             append("Reads per second: ${"%.1f".format(s.rate)}   avg reply: ${s.avgMs} ms\n")
             append("Requests: ${s.req}   failed: ${s.fail}\nLink drops: ${s.drops}   longest gap: ${"%.1f".format(s.maxGap / 1000.0)} s   last outage: ${"%.1f".format(s.lastOutage)} s\n")

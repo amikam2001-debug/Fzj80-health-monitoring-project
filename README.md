@@ -21,3 +21,5 @@ v0.5: logs the adapter voltage (volt lines) at connect and every 30 s, resets th
 v0.6: switches the unit's Bluetooth back on after the unit turns it off (targetSdk 32 so enable() is allowed), backs off when the adapter is contested, ATZ only after failed connects.
 
 v0.7: button to switch the Bluetooth auto re-enable on/off (for call-audio tests), ATZ after the first failed connect, no re-enable attempts after 3 minutes without data.
+
+v1.0: new Drive screen (coolant, load, intake temperature, fuel economy and fuel estimate, battery, fuel trim, events), first alert rules, Alerts list, Settings with the old controls. Trends and Trips are placeholders.

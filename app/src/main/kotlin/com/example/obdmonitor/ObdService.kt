@@ -127,6 +127,7 @@ class ObdService : Service() {
         log = f.bufferedWriter(); Stat.logPath = f.absolutePath
         event("service_start restarts=${Stat.restarts} mode=${prefs.getString("mode", "ble")}")
         btOn = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter.isEnabled
+        Monitor.init(prefs); Monitor.logger = { logLine(it) }
         registerReceiver(btEvents, IntentFilter().apply { addAction(BluetoothDevice.ACTION_ACL_CONNECTED); addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED); addAction(BluetoothAdapter.ACTION_STATE_CHANGED) })
         Thread { loop() }.start()
         Thread { heartbeat() }.start()
@@ -246,7 +247,7 @@ class ObdService : Service() {
         Stat.protocol = clean(send("ATDP", 2000)); Stat.pids = sup.size
         event("connected pids=${sup.size} fast=$fast")
         wasConnected = true; badConnects = 0; sessionStart = System.currentTimeMillis()
-        if (downAt > 0) { Stat.lastOutage = (System.currentTimeMillis() - downAt) / 1000.0; event("outage_s=${Stat.lastOutage}"); downAt = 0 }
+        if (downAt > 0) { Stat.lastOutage = (System.currentTimeMillis() - downAt) / 1000.0; event("outage_s=${Stat.lastOutage}"); if (Stat.lastOutage >= 2.0) Monitor.addEvent("Info", "Adapter reconnected after a ${Stat.lastOutage.toInt()} s gap"); downAt = 0 }
         pollLoop(sup, fast)
         if (linkUp) knownPids = emptySet()      // stopped for a reason other than a link drop: re-scan next time
     }
@@ -303,7 +304,7 @@ class ObdService : Service() {
         Stat.state = "Monitoring"
         while (running && linkUp && fails < 5 && System.currentTimeMillis() - lastOk < 10000) {
             val now = System.currentTimeMillis()
-            if (now >= nextV) { val v = clean(send("ATRV", 2000)); Stat.values["Battery"] = v; event("volt $v"); nextV = now + 30000; continue }
+            if (now >= nextV) { val v = clean(send("ATRV", 2000)); Stat.values["Battery"] = v; Monitor.voltage(v); event("volt $v"); nextV = now + 30000; continue }
             val t = tasks.minByOrNull { it.next } ?: break
             if (t.next > now) { Thread.sleep(minOf(t.next - now, 50L)); continue }
             t.next = now + t.every
@@ -314,7 +315,7 @@ class ObdService : Service() {
             if (txt != null) {
                 fails = 0; Stat.ok++; Stat.maxGap = maxOf(Stat.maxGap, n - lastOk); lastOk = n; Stat.lastOkAt = n; okTimes.add(n)
                 Stat.avgMs = if (Stat.avgMs == 0L) lastMs else (Stat.avgMs * 9 + lastMs) / 10
-                Stat.values[d.name] = txt
+                Stat.values[d.name] = txt; Monitor.update(t.pid, b!!, n)
                 logLine("""{"t":$n,"pid":"${t.pid}","ms":$lastMs,"v":"$txt"}""")
             } else { fails++; Stat.fail++; logLine("""{"t":$n,"ev":"fail","pid":"${t.pid}","raw":"${clean(raw).replace('"', ' ').take(40)}"}""") }
         }
@@ -324,13 +325,15 @@ class ObdService : Service() {
     private fun heartbeat() {
         var n = 0
         while (running) {
-            Thread.sleep(2000)
+            Thread.sleep(1000)
             val now = System.currentTimeMillis()
             while (okTimes.peek()?.let { it < now - 10000 } == true) okTimes.poll()
             Stat.rate = okTimes.size / 10.0
-            getSystemService(NotificationManager::class.java).notify(1, note(overlayText()))
+            try { Monitor.tick(now) } catch (e: Exception) { event("monitor error ${e.message}") }
+            if (n % 2 == 0) getSystemService(NotificationManager::class.java).notify(1, note(overlayText()))
             ui.post { syncOverlay() }
-            if (++n % 5 == 0) event("hb"); synchronized(this) { try { log?.flush() } catch (e: Exception) {} }   // heartbeat gaps in the log reveal a frozen or killed app
+            if (++n % 10 == 0) event("hb")      // heartbeat gaps in the log reveal a frozen or killed app
+            synchronized(this) { try { log?.flush() } catch (e: Exception) {} }
         }
     }
 
