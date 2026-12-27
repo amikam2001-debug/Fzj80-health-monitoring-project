@@ -43,10 +43,10 @@ object Uploader {
         var sent = 0
         val files = dir.listFiles { f -> f.name.endsWith(".jsonl") }?.sortedBy { it.name } ?: emptyList()
         for (f in files) {
+            val len = f.length()          // fixed for this run, so a log that is still growing is not chased with tiny uploads
             while (true) {
                 val key = "up_" + f.name
                 val off = prefs.getLong(key, 0L)
-                val len = f.length()
                 if (len <= off) break
                 val take = minOf(CHUNK.toLong(), len - off).toInt()
                 val buf = ByteArray(take)
