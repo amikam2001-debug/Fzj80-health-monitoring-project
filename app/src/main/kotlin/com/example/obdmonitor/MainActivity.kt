@@ -250,6 +250,10 @@ class MainActivity : Activity() {
         // events
         val c6 = card(); c6.addView(tv("Latest events", 18f, DIM)); dEvents = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         c6.addView(dEvents, vl(WRAP, px(10f)))
+        c6.addView(LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL
+            addView(Button(this@MainActivity).apply { text = "Mark sound glitch"; textSize = 20f; minHeight = px(70f); setOnClickListener { cmd(ObdService.ACT_MARK); Toast.makeText(this@MainActivity, "Marked", Toast.LENGTH_SHORT).show() } })
+            addView(Button(this@MainActivity).apply { text = "Pause / resume polling"; textSize = 20f; minHeight = px(70f); setOnClickListener { cmd(ObdService.ACT_PAUSE) } })
+        }, vl(WRAP, px(10f)))
         row2.addView(c6, wl(6f, g))
         return root
     }
@@ -421,6 +425,8 @@ class MainActivity : Activity() {
         } catch (e: Exception) { Toast.makeText(this, "Could not read that file", Toast.LENGTH_LONG).show() }
     }
 
+    private fun cmd(a: String) = sendBroadcast(Intent(a).setPackage(packageName))
+
     private fun uploadSetup() {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(20f), px(10f), px(20f), 0) }
         val repo = EditText(this).apply { hint = "owner/private-repo-name"; setText(prefs.getString("up_repo", "")); setSingleLine() }
@@ -577,7 +583,7 @@ class MainActivity : Activity() {
         val up = if (s.startedAt > 0 && s.state != "Stopped") (now - s.startedAt) / 1000 else 0
         val age = if (s.lastOkAt > 0) (now - s.lastOkAt) / 1000.0 else -1.0
         return buildString {
-            append("OBD Monitor v1.5\nUpload: ${Uploader.status}\nUpdate: ${Updater.status}\nState: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")} (${prefs.getString("mode", "ble")})  ${s.adapter}\nProtocol: ${s.protocol}   PIDs: ${s.pids}   Auto BT: ${if (prefs.getBoolean("autoBt", true)) "on" else "off"}\n")
+            append("OBD Monitor v1.6\nMarks: ${Stat.marks}   Polling paused: ${if (Stat.paused) "yes" else "no"}\nUpload: ${Uploader.status}\nUpdate: ${Updater.status}\nState: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")} (${prefs.getString("mode", "ble")})  ${s.adapter}\nProtocol: ${s.protocol}   PIDs: ${s.pids}   Auto BT: ${if (prefs.getBoolean("autoBt", true)) "on" else "off"}\n")
             append("Service up: ${up / 60} min ${up % 60} s   unexpected restarts: ${s.restarts}\n")
             append("Reads per second: ${"%.1f".format(s.rate)}   avg reply: ${s.avgMs} ms\n")
             append("Requests: ${s.req}   failed: ${s.fail}\nLink drops: ${s.drops}   longest gap: ${"%.1f".format(s.maxGap / 1000.0)} s   last outage: ${"%.1f".format(s.lastOutage)} s\n")

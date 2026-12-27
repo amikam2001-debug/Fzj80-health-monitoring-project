@@ -46,6 +46,7 @@ object Stat {
     @Volatile var req = 0L; @Volatile var ok = 0L; @Volatile var fail = 0L; @Volatile var drops = 0; @Volatile var restarts = 0
     @Volatile var rate = 0.0; @Volatile var avgMs = 0L; @Volatile var maxGap = 0L; @Volatile var lastOkAt = 0L
     @Volatile var startedAt = 0L; @Volatile var lastError = ""; @Volatile var logPath = ""; @Volatile var lastOutage = 0.0
+    @Volatile var marks = 0; @Volatile var paused = false
     val values = ConcurrentHashMap<String, String>()
 }
 
@@ -76,12 +77,32 @@ class ObdService : Service() {
     private val btEvents = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
             val d: BluetoothDevice? = i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
-            event("bt ${i.action?.substringAfterLast('.')} ${d?.name ?: ""} ${d?.address ?: ""} state=${i.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)}")
+            event("bt ${i.action?.substringAfter("android.")} ${d?.name ?: ""} ${d?.address ?: ""} state=${i.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)} p=${i.getIntExtra("android.bluetooth.profile.extra.STATE", -1)} ws=${i.getIntExtra("wifi_state", -1)}")
             val st = i.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)
             if (st == BluetoothAdapter.STATE_OFF) { btOn = false; if (running && prefs.getBoolean("autoBt", true)) ui.postDelayed({ tryEnable() }, 1500) }   // switch the radio back on, as Torque seems to
             if (st == BluetoothAdapter.STATE_ON) btOn = true
             if (st == BluetoothAdapter.STATE_ON || (i.action == BluetoothDevice.ACTION_ACL_CONNECTED && d?.address == prefs.getString("addr", null))) wake.release()   // reconnect right away
         }
+    }
+    companion object { const val ACT_MARK = "com.example.obdmonitor.MARK"; const val ACT_PAUSE = "com.example.obdmonitor.PAUSE" }
+    private val cmdRx = object : BroadcastReceiver() { override fun onReceive(c: Context, i: Intent) { if (i.action == ACT_MARK) mark() else if (i.action == ACT_PAUSE) togglePause() } }
+    private fun mark() { Stat.marks++; event("MARK sound glitch #${Stat.marks}"); snap() }
+    private fun togglePause() { Stat.paused = !Stat.paused; event(if (Stat.paused) "polling PAUSED (test)" else "polling RESUMED") }
+    private var lastCpu = 0L; private var lastCpuAt = 0L
+    /** One line of system state: what else could be disturbing the sound (CPU, memory, heat, Wi-Fi link, audio state). */
+    private fun snap() {
+        try {
+            val now = android.os.SystemClock.elapsedRealtime(); val cpu = android.os.Process.getElapsedCpuTime()
+            val pct = if (lastCpuAt == 0L) 0.0 else (cpu - lastCpu) * 100.0 / (now - lastCpuAt).coerceAtLeast(1)
+            lastCpu = cpu; lastCpuAt = now
+            val am = getSystemService(AUDIO_SERVICE) as android.media.AudioManager
+            val wi = (applicationContext.getSystemService(WIFI_SERVICE) as android.net.wifi.WifiManager).connectionInfo
+            val wifi = if (wi == null || wi.networkId == -1) "off" else "${wi.rssi}dBm/${wi.frequency}MHz/${wi.linkSpeed}Mbps"
+            val thermal = if (android.os.Build.VERSION.SDK_INT >= 29) (getSystemService(POWER_SERVICE) as PowerManager).currentThermalStatus else -1
+            val mi = android.app.ActivityManager.MemoryInfo().also { (getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager).getMemoryInfo(it) }
+            val load = try { File("/proc/loadavg").readText().split(" ").take(3).joinToString("/") } catch (e: Exception) { "n/a" }
+            event("snap appcpu=${"%.1f".format(pct)}% audiomode=${am.mode} music=${am.isMusicActive} wifi=$wifi thermal=$thermal freemem=${mi.availMem / 1048576}MB low=${mi.lowMemory} load=$load paused=${Stat.paused}")
+        } catch (e: Exception) { event("snap error ${e.javaClass.simpleName}") }
     }
     private val replies = LinkedBlockingQueue<String>()
     private val buf = StringBuilder()
@@ -127,14 +148,19 @@ class ObdService : Service() {
         log = f.bufferedWriter(); Stat.logPath = f.absolutePath
         event("service_start restarts=${Stat.restarts} mode=${prefs.getString("mode", "ble")}")
         btOn = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter.isEnabled
+        Stat.paused = false; Stat.marks = 0
         Monitor.init(prefs); Monitor.logger = { logLine(it) }
-        registerReceiver(btEvents, IntentFilter().apply { addAction(BluetoothDevice.ACTION_ACL_CONNECTED); addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED); addAction(BluetoothAdapter.ACTION_STATE_CHANGED) })
+        registerReceiver(btEvents, IntentFilter().apply { addAction(BluetoothDevice.ACTION_ACL_CONNECTED); addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED); addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+            for (a in listOf("android.bluetooth.a2dp.profile.action.CONNECTION_STATE_CHANGED", "android.bluetooth.a2dp.profile.action.PLAYING_STATE_CHANGED", "android.bluetooth.headset.profile.action.CONNECTION_STATE_CHANGED", "android.bluetooth.headset.profile.action.AUDIO_STATE_CHANGED", "android.net.wifi.WIFI_STATE_CHANGED", "android.net.wifi.STATE_CHANGE", "android.media.AUDIO_BECOMING_NOISY")) addAction(a) })
+        registerReceiver(cmdRx, IntentFilter().apply { addAction(ACT_MARK); addAction(ACT_PAUSE) })
         Thread { loop() }.start()
         Thread { heartbeat() }.start()
     }
 
     private fun note(t: String): Notification = Notification.Builder(this, "obd").setContentTitle("OBD monitor").setContentText(t)
         .setSmallIcon(android.R.drawable.stat_notify_sync).setOngoing(true)
+        .addAction(android.R.drawable.ic_menu_mylocation, "Mark glitch", PendingIntent.getBroadcast(this, 1, Intent(ACT_MARK).setPackage(packageName), PendingIntent.FLAG_IMMUTABLE))
+        .addAction(android.R.drawable.ic_media_pause, if (Stat.paused) "Resume polling" else "Pause polling", PendingIntent.getBroadcast(this, 2, Intent(ACT_PAUSE).setPackage(packageName), PendingIntent.FLAG_IMMUTABLE))
         .setContentIntent(PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)).build()
 
     private fun logLine(s: String) { synchronized(this) { try { log?.write(s); log?.newLine() } catch (e: Exception) {} } }
@@ -323,6 +349,8 @@ class ObdService : Service() {
         var nextCodes = System.currentTimeMillis() + 5000; var nextV = 0L; var fails = 0; var lastOk = System.currentTimeMillis()
         Stat.state = "Monitoring"
         while (running && linkUp && fails < 5 && System.currentTimeMillis() - lastOk < 10000) {
+            if (Stat.paused) { lastOk = System.currentTimeMillis(); Stat.state = "Paused (test)"; Thread.sleep(200); continue }
+            if (Stat.state != "Monitoring") Stat.state = "Monitoring"
             val now = System.currentTimeMillis()
             if (now >= nextV) { val v = clean(send("ATRV", 2000)); Stat.values["Battery"] = v; Monitor.voltage(v); event("volt $v"); nextV = now + 30000; continue }
             if (now >= nextCodes) { readCodes(); nextCodes = now + 60000; continue }
@@ -354,6 +382,7 @@ class ObdService : Service() {
             if (n % 2 == 0) getSystemService(NotificationManager::class.java).notify(1, note(overlayText()))
             ui.post { syncOverlay() }
             if (n % 7200 == 120) Updater.checkAsync(this, prefs)
+            if (n % 5 == 0) snap()
             if (n % 120 == 60) Uploader.runAsync(this, prefs, File(getExternalFilesDir(null), "logs"))
             if (++n % 10 == 0) event("hb")      // heartbeat gaps in the log reveal a frozen or killed app
             synchronized(this) { try { log?.flush() } catch (e: Exception) {} }
@@ -377,6 +406,7 @@ class ObdService : Service() {
     override fun onDestroy() {
         running = false; linkUp = false
         try { unregisterReceiver(btEvents) } catch (e: Exception) {}
+        try { unregisterReceiver(cmdRx) } catch (e: Exception) {}
         try { sock?.close() } catch (e: Exception) {}
         prefs.edit().putBoolean("clean", true).apply()         // a normal stop
         event("service_stop"); try { log?.close() } catch (e: Exception) {}
