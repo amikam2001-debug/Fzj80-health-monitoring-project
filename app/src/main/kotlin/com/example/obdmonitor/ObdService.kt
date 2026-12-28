@@ -73,6 +73,7 @@ class ObdService : Service() {
     private var sessionStart = 0L
     private var flap = 0
     private var badConnects = 0
+    private var failStreak = 0
     // Logs every Bluetooth connect/disconnect (adapter, iPhone, ...) so a drop can be matched with what caused it.
     private val btEvents = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
@@ -110,6 +111,7 @@ class ObdService : Service() {
     private var log: BufferedWriter? = null
     private var wl: PowerManager.WakeLock? = null
     private var overlay: TextView? = null
+    private var overlayPos = -1
     private val ui = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("obd", MODE_PRIVATE) }
 
@@ -153,6 +155,8 @@ class ObdService : Service() {
         registerReceiver(btEvents, IntentFilter().apply { addAction(BluetoothDevice.ACTION_ACL_CONNECTED); addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED); addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
             for (a in listOf("android.bluetooth.a2dp.profile.action.CONNECTION_STATE_CHANGED", "android.bluetooth.a2dp.profile.action.PLAYING_STATE_CHANGED", "android.bluetooth.headset.profile.action.CONNECTION_STATE_CHANGED", "android.bluetooth.headset.profile.action.AUDIO_STATE_CHANGED", "android.net.wifi.WIFI_STATE_CHANGED", "android.net.wifi.STATE_CHANGE", "android.media.AUDIO_BECOMING_NOISY")) addAction(a) })
         registerReceiver(cmdRx, IntentFilter().apply { addAction(ACT_MARK); addAction(ACT_PAUSE) })
+        if (prefs.getBoolean("phoneSrv", true)) Ext.startServer(prefs)
+        ui.post { Ext.startGps(this) }
         Thread { loop() }.start()
         Thread { heartbeat() }.start()
     }
@@ -236,8 +240,9 @@ class ObdService : Service() {
             val addr = prefs.getString("addr", null)
             if (addr == null) { Stat.state = "Choose an adapter first"; Thread.sleep(2000); continue }
             if (!btOn) { Stat.state = "Waiting: the unit's Bluetooth is off"; if (prefs.getBoolean("autoBt", true)) tryEnable(); wake.tryAcquire(2000, TimeUnit.MILLISECONDS); wake.drainPermits(); continue }
-            try { connectOnce(addr); wait = 1000L } catch (e: Exception) { Stat.lastError = e.message ?: "error"; event("error ${e.message}"); badConnects++ }
+            try { connectOnce(addr); wait = 1000L } catch (e: Exception) { Stat.lastError = e.message ?: "error"; if (failStreak < 3 || failStreak % 10 == 0) event("error ${e.message} (try ${failStreak + 1})"); badConnects++; failStreak++ }
             if (wasConnected) {
+                failStreak = 0
                 downAt = System.currentTimeMillis(); wasConnected = false; wait = 1000L
                 flap = if (downAt - sessionStart < 15000) flap + 1 else 0
                 if (flap >= 3) { Stat.state = "Adapter busy or unstable (another app using it?)"; event("flapping"); Thread.sleep(8000); flap = 0 }   // do not fight another app for the adapter
@@ -247,7 +252,7 @@ class ObdService : Service() {
             if (running) {
                 Stat.drops++; Stat.state = "Reconnecting"
                 wake.tryAcquire(wait, TimeUnit.MILLISECONDS); wake.drainPermits()      // wakes early when Bluetooth or the adapter comes back
-                wait = minOf(wait * 2, 5000)
+                wait = when { failStreak < 4 -> minOf(wait * 2, 5000L); failStreak < 12 -> 15000L; else -> 30000L }      // adapter unplugged or car off: retry slowly
             }
         }
     }
@@ -280,10 +285,12 @@ class ObdService : Service() {
 
     // The unit turns Bluetooth off after the iPhone connects. Switch it back on (needs targetSdk 32 or lower).
     private fun tryEnable() {
-        val now = System.currentTimeMillis(); if (now - lastEnable < 4000) return; lastEnable = now
+        // Keep the radio on so the iPhone can always reconnect, but quietly: at most one try per 20 s, and one per minute once there has been no data for 3 min.
+        val now = System.currentTimeMillis()
         val ref = if (Stat.lastOkAt > 0) Stat.lastOkAt else Stat.startedAt
-        if (now - ref > 180000) { event("bt_enable skipped: no data for 3 min"); return }      // the unit is probably shutting down: do not fight it
-        try { val ad = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter; event("bt_enable result=${ad.enable()}") }
+        val gap = if (now - ref > 180000) 60000L else 20000L
+        if (now - lastEnable < gap) return; lastEnable = now
+        try { val ad = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter; if (!ad.isEnabled) event("bt_enable result=${ad.enable()}") }
         catch (e: Exception) { event("bt_enable failed ${e.message}") }
     }
 
@@ -341,6 +348,15 @@ class ObdService : Service() {
         return out
     }
 
+    /** Drops values the engine cannot really have: O2 sensor stuck at 1.245 V, wild timing, garbage speed frames. */
+    private fun plausible(pid: String, b: IntArray): Boolean = when (pid) {
+        "14", "15" -> b[0] < 240                       // 1.2 V or more is the sensor clamp, not a voltage
+        "0E" -> b[0] / 2.0 - 64 in -15.0..60.0
+        "0D" -> b[0] <= 220
+        "04", "11" -> b[0] <= 255
+        else -> true
+    }
+
     private fun pollLoop(sup: Set<String>, fast: Boolean) {
         val speedUp = if (prefs.getString("mode", "ble") == "classic") 2L else 1L      // classic Bluetooth answers in about 50 ms, so poll twice as often
         val tasks = listOf("0D" to 2000L, "10" to 2000L, "06" to 2000L, "0C" to 2000L, "04" to 4000L, "11" to 4000L, "0E" to 4000L,
@@ -364,8 +380,8 @@ class ObdService : Service() {
             if (txt != null) {
                 fails = 0; Stat.ok++; Stat.maxGap = maxOf(Stat.maxGap, n - lastOk); lastOk = n; Stat.lastOkAt = n; okTimes.add(n)
                 Stat.avgMs = if (Stat.avgMs == 0L) lastMs else (Stat.avgMs * 9 + lastMs) / 10
-                Stat.values[d.name] = txt; Monitor.update(t.pid, b!!, n)
-                logLine("""{"t":$n,"pid":"${t.pid}","ms":$lastMs,"v":"$txt"}""")
+                if (plausible(t.pid, b!!)) { Stat.values[d.name] = txt; Monitor.update(t.pid, b, n); logLine("""{"t":$n,"pid":"${t.pid}","ms":$lastMs,"v":"$txt"}""") }
+                else logLine("""{"t":$n,"ev":"reject","pid":"${t.pid}","v":"$txt"}""")
             } else { fails++; Stat.fail++; logLine("""{"t":$n,"ev":"fail","pid":"${t.pid}","raw":"${clean(raw).replace('"', ' ').take(40)}"}""") }
         }
     }
@@ -383,6 +399,9 @@ class ObdService : Service() {
             ui.post { syncOverlay() }
             if (n % 7200 == 120) Updater.checkAsync(this, prefs)
             if (n % 5 == 0) snap()
+            if (n % 30 == 2 && !Ext.gpsOn) ui.post { Ext.startGps(this) }
+            if (n % 600 == 20) Ext.weatherAsync(this)
+            if (n % 10 == 3 && (Ext.gpsOn || Ext.phoneAt > 0 || !Ext.outF.isNaN())) event(Ext.logText())
             if (n % 120 == 60) Uploader.runAsync(this, prefs, File(getExternalFilesDir(null), "logs"))
             if (++n % 10 == 0) event("hb")      // heartbeat gaps in the log reveal a frozen or killed app
             synchronized(this) { try { log?.flush() } catch (e: Exception) {} }
@@ -391,15 +410,29 @@ class ObdService : Service() {
 
     private fun overlayText() = "OBD ${Stat.state}  ${"%.1f".format(Stat.rate)}/s  err ${Stat.fail}  ${Stat.values["Speed"] ?: ""}  ${Stat.values["Coolant"] ?: ""}"
 
+    /** Floating status over CarPlay: three short lines of the most useful numbers. */
+    private fun overlayBig(): String {
+        val m = Monitor
+        fun f(d: Double, dec: Int = 0) = if (d.isNaN()) "--" else String.format(Locale.US, "%.${dec}f", d)
+        val w = m.worst(); val n = m.activeCount()
+        val l1 = if (Stat.state == "Monitoring") "Coolant ${f(m.coolantF)}\u00B0F   Batt ${f(m.volts, 1)} V" else "OBD: ${Stat.state}"
+        val l2 = "MPG ${f(m.instMpg, 1)}   Trip ${f(m.tripMpg(), 1)}   Load ${f(m.load)}%"
+        val l3 = (if (w == "") "All normal" else "${w.uppercase()}: $n item" + (if (n > 1) "s" else "")) + (if (!Ext.outF.isNaN()) "   Out ${f(Ext.outF)}\u00B0F" else "") + (if (!Ext.gradePct.isNaN()) "   Grade ${String.format(Locale.US, "%+.1f", Ext.gradePct)}%" else "")
+        return "$l1\n$l2\n$l3"
+    }
+
     private fun syncOverlay() {
         val want = prefs.getBoolean("overlay", false) && Settings.canDrawOverlays(this)
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
         if (!want) { overlay?.let { wm.removeView(it) }; overlay = null; return }
-        overlay?.let { it.text = overlayText(); return }
-        val v = TextView(this).apply { setTextColor(0xFFFFFFFF.toInt()); setBackgroundColor(0xAA000000.toInt()); setPadding(16, 8, 16, 8); textSize = 16f; text = overlayText() }
+        val pos = prefs.getInt("overlayPos", 0)
+        if (overlayPos != pos) { overlay?.let { wm.removeView(it) }; overlay = null }
+        overlay?.let { it.text = overlayBig(); return }
+        overlayPos = pos
+        val v = TextView(this).apply { setTextColor(0xFFFFFFFF.toInt()); setBackgroundColor(0xBB000000.toInt()); setPadding(18, 10, 18, 10); textSize = 18f; text = overlayBig() }
         val lp = WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
-            PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.END; x = 16; y = 16 }
+            PixelFormat.TRANSLUCENT).apply { gravity = listOf(Gravity.TOP or Gravity.END, Gravity.BOTTOM or Gravity.END, Gravity.BOTTOM or Gravity.START, Gravity.TOP or Gravity.START)[pos % 4]; x = 16; y = 16 }
         wm.addView(v, lp); overlay = v
     }
 
@@ -409,6 +442,7 @@ class ObdService : Service() {
         try { unregisterReceiver(cmdRx) } catch (e: Exception) {}
         try { sock?.close() } catch (e: Exception) {}
         prefs.edit().putBoolean("clean", true).apply()         // a normal stop
+        Ext.stopGps(); Ext.stopServer()
         event("service_stop"); try { log?.close() } catch (e: Exception) {}
         try { gatt?.close() } catch (e: Exception) {}
         overlay?.let { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it) }; overlay = null

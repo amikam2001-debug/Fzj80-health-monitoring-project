@@ -27,13 +27,17 @@ object Uploader {
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 
-    fun runAsync(ctx: Context, prefs: SharedPreferences, dir: File) {
-        if (!configured(prefs)) { status = "Upload not set up (Settings > Upload setup)"; return }
-        if (busy) return
-        if (!online(ctx)) { status = "Waiting for internet (hotspot)"; return }
+    private fun now() = java.text.SimpleDateFormat("h:mm:ss a", java.util.Locale.US).format(java.util.Date())
+
+    /** done(result) is called on a background thread when this attempt is finished, so the screen can show the real result. */
+    fun runAsync(ctx: Context, prefs: SharedPreferences, dir: File, done: ((String) -> Unit)? = null) {
+        if (!configured(prefs)) { status = "Upload not set up (Settings > Upload setup) [${now()}]"; done?.invoke(status); return }
+        if (busy) { done?.invoke("Upload already running: $status"); return }
+        if (!online(ctx)) { status = "Waiting for internet (hotspot) [${now()}]"; done?.invoke(status); return }
         busy = true
         Thread {
-            try { run(prefs, dir) } catch (e: Exception) { status = "Upload error: ${e.javaClass.simpleName} ${e.message}" } finally { busy = false }
+            try { run(prefs, dir) } catch (e: Exception) { status = "Upload error: ${e.javaClass.simpleName} ${e.message} [${now()}]" } finally { busy = false }
+            done?.invoke(status)
         }.start()
     }
 
@@ -61,7 +65,7 @@ object Uploader {
                 if (code == 200 || code == 201 || code == 422) {      // 422 = this chunk is already there
                     prefs.edit().putLong(key, off + end).apply(); sent++
                 } else {
-                    status = when (code) { 401, 403 -> "Upload refused (HTTP $code): check the token"; 404 -> "Upload failed (HTTP 404): check repo name and token access"; else -> "Upload failed (HTTP $code)" }
+                    status = when (code) { 401, 403 -> "Upload refused (HTTP $code): check the token"; 404 -> "Upload failed (HTTP 404): check repo name and token access"; else -> "Upload failed (HTTP $code)" } + " [${now()}]"
                     return
                 }
             }

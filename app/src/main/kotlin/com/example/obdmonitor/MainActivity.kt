@@ -57,6 +57,10 @@ class MainActivity : Activity() {
     private val prefs by lazy { getSharedPreferences("obd", MODE_PRIVATE) }
     private var u = 1f
     private var tab = 0
+    private var compact = false                    // narrow window, for example one half of the unit's split screen
+    private lateinit var tabKeys: List<String>
+    private var dExt: TextView? = null
+    private lateinit var dSens: TextView
     private lateinit var content: FrameLayout
     private lateinit var navItems: List<TextView>
     private lateinit var hdrChip: TextView; private lateinit var hdrAdapter: TextView; private lateinit var hdrDot: View
@@ -145,32 +149,40 @@ class MainActivity : Activity() {
         val dm = resources.displayMetrics
         val sbId = resources.getIdentifier("status_bar_height", "dimen", "android")
         val sb = if (sbId > 0) resources.getDimensionPixelSize(sbId) else 0
-        u = minOf(dm.widthPixels / 1280f, (dm.heightPixels - sb) / 768f)
+        // Window width, not screen width: in split screen the window is only half as wide.
+        var ww = dm.widthPixels
+        if (Build.VERSION.SDK_INT >= 30) ww = minOf(ww, windowManager.currentWindowMetrics.bounds.width())
+        ww = minOf(ww, (resources.configuration.screenWidthDp * dm.density).toInt().coerceAtLeast(300))
+        compact = ww < 960
+        u = if (compact) ww / 640f else minOf(dm.widthPixels / 1280f, (dm.heightPixels - sb) / 768f)
+        tabKeys = if (compact) listOf("drive", "sensors", "alerts", "settings") else listOf("drive", "trends", "alerts", "trips", "sensors", "settings")
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(BG) }
-        root.addView(headerBar(), vl(px(68f)))
+        root.addView(headerBar(), vl(px(if (compact) 60f else 68f)))
         content = FrameLayout(this)
         root.addView(content, vl(0, 0, 1f))
-        root.addView(navBar(), vl(px(76f)))
-        views = listOf(driveView(), trendsView(), alertsView(), tripsView(), settingsView())
+        root.addView(navBar(), vl(px(if (compact) 64f else 76f)))
+        views = tabKeys.map { when (it) { "drive" -> driveView(); "trends" -> trendsView(); "alerts" -> alertsView(); "trips" -> tripsView(); "sensors" -> sensorsView(); else -> settingsView() } }
         setContentView(root)
-        show(0)
+        show(tabKeys.indexOf(b?.getString("tabKey")).coerceAtLeast(0))
     }
+
+    override fun onSaveInstanceState(o: Bundle) { super.onSaveInstanceState(o); o.putString("tabKey", tabKeys[tab]) }
 
     private fun headerBar(): View {
         val hb = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(px(28f), 0, px(28f), 0); setBackgroundColor(BG) }
-        hb.addView(tv("FZJ80 Health", 22f, INK, true), LinearLayout.LayoutParams(0, WRAP, 1f))
-        hdrChip = tv("", 18f, INK, true); hb.addView(hdrChip, LinearLayout.LayoutParams(WRAP, WRAP))
+        hb.addView(tv(if (compact) "FZJ80" else "FZJ80 Health", 22f, INK, true), LinearLayout.LayoutParams(0, WRAP, 1f))
+        hdrChip = tv("", if (compact) 16f else 18f, INK, true); hb.addView(hdrChip, LinearLayout.LayoutParams(WRAP, WRAP))
         val right = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL or Gravity.END }
         hdrDot = View(this); right.addView(hdrDot, LinearLayout.LayoutParams(px(10f), px(10f)).apply { setMargins(0, 0, px(10f), 0) })
-        hdrAdapter = tv("", 16f, DIM); right.addView(hdrAdapter)
+        hdrAdapter = tv("", if (compact) 14f else 16f, DIM); right.addView(hdrAdapter)
         hb.addView(right, LinearLayout.LayoutParams(0, WRAP, 1f))
         return hb
     }
 
     private fun navBar(): View {
         val n = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setBackgroundColor(BG) }
-        navItems = listOf("Drive", "Trends", "Alerts", "Trips", "Settings").mapIndexed { i, s ->
-            tv(s, 19f, DIM, true).apply { gravity = Gravity.CENTER; setOnClickListener { show(i) } }
+        navItems = tabKeys.mapIndexed { i, k ->
+            tv(mapOf("drive" to "Drive", "trends" to "Trends", "alerts" to "Alerts", "trips" to "Trips", "sensors" to "Sensors", "settings" to "Settings")[k]!!, if (compact) 17f else 19f, DIM, true).apply { gravity = Gravity.CENTER; setOnClickListener { show(i) } }
         }
         navItems.forEach { n.addView(it, LinearLayout.LayoutParams(0, MATCH, 1f)) }
         return n
@@ -255,6 +267,16 @@ class MainActivity : Activity() {
             addView(Button(this@MainActivity).apply { text = "Pause / resume polling"; textSize = 20f; minHeight = px(70f); setOnClickListener { cmd(ObdService.ACT_PAUSE) } })
         }, vl(WRAP, px(10f)))
         row2.addView(c6, wl(6f, g))
+        val cExt = card(); cExt.addView(tv("Outside, altitude, road grade", 18f, DIM)); dExt = tv("--", 24f, INK, true); cExt.addView(dExt, vl(WRAP, px(10f)))
+        if (compact) {
+            // narrow window (half of the split screen): one column that scrolls, same cards
+            row1.removeAllViews(); row2.removeAllViews(); col.removeAllViews()
+            val sv = ScrollView(this); val c = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(14f), px(6f), px(14f), px(14f)) }
+            fun add(v: View, hh: Float) = c.addView(v, vl(px(hh), px(12f)))
+            fun pair(l: View, r: View, hh: Float) { val rr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }; rr.addView(l, wl(1f)); rr.addView(r, wl(1f, px(12f))); c.addView(rr, vl(px(hh), px(12f))) }
+            add(c1, 320f); pair(a.third, b2.third, 170f); add(c3, 320f); pair(c4, c5, 190f); add(cExt, 110f); add(c6, 360f)
+            sv.addView(c); return sv
+        }
         return root
     }
 
@@ -411,6 +433,64 @@ class MainActivity : Activity() {
         sv.addView(alertsList); return sv
     }
 
+    /* ---------- Sensors tab: unit GPS, weather, values pushed by the iPhone ---------- */
+    private fun sensorsView(): View {
+        val sv = ScrollView(this); val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(if (compact) 14f else 28f), px(16f), px(if (compact) 14f else 28f), px(16f)) }
+        val c = card(); c.addView(tv("Position, weather and iPhone", 18f, DIM))
+        dSens = tv("", if (compact) 16f else 19f, INK).apply { typeface = Typeface.MONOSPACE }; c.addView(dSens, vl(WRAP, px(10f)))
+        col.addView(c, vl(WRAP))
+        fun btn(t: String, f: () -> Unit) { col.addView(Button(this).apply { text = t; setOnClickListener { f() } }) }
+        btn("Allow location (unit GPS)") { askLocation(true) }
+        btn("Update weather now") { Ext.weatherAsync(this); toast("Asking the internet... see this page") }
+        btn("iPhone setup steps") { phoneHelp() }
+        btn("iPhone receiver on/off") { val v = !prefs.getBoolean("phoneSrv", true); prefs.edit().putBoolean("phoneSrv", v).apply(); if (v) Ext.startServer(prefs) else Ext.stopServer(); toast("iPhone receiver " + if (v) "on" else "off") }
+        btn("New PIN for the iPhone") { prefs.edit().remove("phone_pin").apply(); Ext.stopServer(); if (prefs.getBoolean("phoneSrv", true)) Ext.startServer(prefs); toast("New PIN: ${Ext.pin(prefs)}. Change it in the iPhone shortcut too.") }
+        sv.addView(col); return sv
+    }
+
+    private fun sensText(): String {
+        val e = Ext; val now = System.currentTimeMillis()
+        fun d(x: Double, dec: Int = 0, unit: String = "") = if (x.isNaN()) "--" else String.format(Locale.US, "%.${dec}f", x) + unit
+        fun age(t: Long) = if (t == 0L) "never" else "${(now - t) / 1000} s ago"
+        return buildString {
+            append("UNIT GPS\n  ${e.gpsState}\n  altitude ${d(e.altFt, 0, " ft")}   grade ${d(e.gradePct, 1, " %")}\n  GPS speed ${d(e.gpsMph, 0, " mph")}   last fix ${age(e.gpsFixAt)}\n\n")
+            append("WEATHER (internet)\n  outside ${d(e.outF, 0, " F")}   pressure ${d(e.pressHpa, 0, " hPa")}\n  ${e.weatherState}   updated ${age(e.weatherAt)}\n\n")
+            append("IPHONE (pushed by a shortcut)\n  last values ${age(e.phoneAt)}   count ${e.phoneCount}\n  altitude ${d(e.phoneAltFt, 0, " ft")}   temp ${d(e.phoneTempF, 0, " F")}\n  pressure ${d(e.phoneBaro, 0, " hPa")}   battery ${d(e.phoneBat, 0, " %")}\n\n")
+            append("RECEIVER\n  ${e.serverState}\n  http://${e.ip(this@MainActivity)}:${Ext.PORT}/p?k=${Ext.pin(prefs)}")
+        }
+    }
+
+    private fun phoneHelp() {
+        val url = "http://${Ext.ip(this)}:${Ext.PORT}/p?k=${Ext.pin(prefs)}"
+        AlertDialog.Builder(this).setTitle("Send iPhone values to the unit").setMessage(
+            "An Android app cannot read the iPhone's sensors by itself. The iPhone has to send them.\n\n" +
+            "1. iPhone Hotspot on, the unit joined to it (this is how logs upload too).\n" +
+            "2. Shortcuts app > new shortcut with these actions:\n" +
+            "   Get Current Location > Get Details of Locations (Altitude)\n" +
+            "   Get Battery Level\n" +
+            "   Get Contents of URL (GET):\n   $url&altm=<Altitude>&bat=<Battery Level>\n" +
+            "   (optional &tempc=<outside temperature from Get Current Weather>)\n" +
+            "3. Shortcuts > Automation > CarPlay connects > Run Immediately, and put the steps inside Repeat with Wait 30 seconds.\n" +
+            "4. Allow Local Network for Shortcuts on the iPhone when asked.\n\n" +
+            "The unit address changes if the hotspot gives it a new one; check this page. Values are only accepted with the PIN. This is untested on your truck: tell me what the Sensors page shows."
+        ).setPositiveButton("OK", null).show()
+    }
+
+    private fun askLocation(manual: Boolean) {
+        val need = listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION).filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (need.isEmpty()) { if (manual) toast("Location is already allowed"); return }
+        requestPermissions(need.toTypedArray(), 2)
+    }
+
+    override fun onRequestPermissionsResult(code: Int, p: Array<out String>, r: IntArray) {
+        super.onRequestPermissionsResult(code, p, r)
+        // The service only gets location while running in the background if it was started after the permission was granted: restart it.
+        if (code == 2 && r.any { it == PackageManager.PERMISSION_GRANTED } && Stat.state != "Stopped") {
+            stopService(Intent(this, ObdService::class.java))
+            h.postDelayed({ if (!prefs.getBoolean("userStopped", false)) startForegroundService(Intent(this, ObdService::class.java)) }, 1500)
+        }
+    }
+
     override fun onActivityResult(req: Int, res: Int, data: Intent?) {
         super.onActivityResult(req, res, data)
         if (req != 4711 || res != RESULT_OK) return
@@ -444,7 +524,8 @@ class MainActivity : Activity() {
         btn("2. Start monitoring") { prefs.edit().putBoolean("userStopped", false).apply(); if (perms()) startForegroundService(Intent(this, ObdService::class.java)) }
         btn("Stop monitoring") { prefs.edit().putBoolean("userStopped", true).apply(); stopService(Intent(this, ObdService::class.java)) }
         btn("Allow background running") { startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))) }
-        btn("Floating status on/off") { overlayToggle() }
+        btn("Floating status on/off (shows over CarPlay)") { overlayToggle() }
+        btn("Floating status: move to next corner") { val v = (prefs.getInt("overlayPos", 0) + 1) % 4; prefs.edit().putInt("overlayPos", v).apply(); toast("Floating status moves to corner ${v + 1} of 4 within a second") }
         btn("Fast mode on/off (next connect)") { val v = !prefs.getBoolean("fast", true); prefs.edit().putBoolean("fast", v).apply(); toast("Fast mode " + if (v) "on" else "off") }
         btn("Auto re-enable Bluetooth on/off") { val v = !prefs.getBoolean("autoBt", true); prefs.edit().putBoolean("autoBt", v).apply(); toast("Auto re-enable Bluetooth " + if (v) "on" else "off") }
         btn("I filled the tank (reset fuel estimate)") { AlertDialog.Builder(this).setTitle("Tank filled to the pump click?").setMessage("This resets the fuel estimate to a full 25 gallons.").setPositiveButton("Yes") { _, _ -> Monitor.filled() }.setNegativeButton("Cancel", null).show() }
@@ -452,7 +533,7 @@ class MainActivity : Activity() {
         btn("Upload setup (repo and token)") { uploadSetup() }
         btn("Upload setup from a file (USB stick)") { try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 4711) } catch (e: Exception) { Toast.makeText(this, "No file picker on this unit", Toast.LENGTH_LONG).show() } }
         btn("Check for app update / install") { if (Updater.readyFile != null) { if (!Updater.install(this)) Toast.makeText(this, "Allow installs from this app, then tap again", Toast.LENGTH_LONG).show() } else { Updater.checkAsync(this, prefs, true); Toast.makeText(this, "Checking... see Diagnostics", Toast.LENGTH_SHORT).show() } }
-        btn("Upload logs now") { Uploader.runAsync(this, prefs, File(getExternalFilesDir(null), "logs")); Toast.makeText(this, Uploader.status, Toast.LENGTH_SHORT).show() }
+        btn("Upload logs now") { toast("Uploading..."); Uploader.runAsync(this, prefs, File(getExternalFilesDir(null), "logs")) { r -> runOnUiThread { toast(r) } } }
         diag = tv("", 16f, DIM).apply { typeface = Typeface.MONOSPACE }; col.addView(diag, vl(WRAP, px(16f)))
         sv.addView(col); return sv
     }
@@ -468,6 +549,7 @@ class MainActivity : Activity() {
                 .setPositiveButton("Install") { _, _ -> if (!Updater.install(this)) Toast.makeText(this, "Allow installs from this app, then tap Install again in Settings", Toast.LENGTH_LONG).show() }
                 .setNegativeButton("Later", null).show()
         }
+        if (hasPerms() && !prefs.getBoolean("askedLoc", false)) { prefs.edit().putBoolean("askedLoc", true).apply(); askLocation(false) }
         // start monitoring on its own once an adapter is chosen, unless it was stopped on purpose
         if (prefs.getString("addr", null) != null && Stat.state == "Stopped" && !prefs.getBoolean("userStopped", false) && hasPerms())
             startForegroundService(Intent(this, ObdService::class.java))
@@ -487,14 +569,15 @@ class MainActivity : Activity() {
         if (w == "") setChip(hdrChip, "All normal", "ok") else setChip(hdrChip, "$w: $n item" + if (n > 1) "s" else "", w)
         val good = Stat.state == "Monitoring"
         hdrDot.background = box(if (good) 0xFF5FD0A0.toInt() else if (Stat.state == "Stopped") 0xFF6B8794.toInt() else AMBER, 0, 99f)
-        hdrAdapter.text = (if (good) "Adapter connected, ${fmt(Stat.rate, 1)} reads per second" else Stat.state) + "   " + SimpleDateFormat("h:mm a", Locale.US).format(Date())
-        navItems[2].text = if (n > 0) "Alerts ($n)" else "Alerts"
-        when (tab) {
-            0 -> refreshDrive()
-            1 -> refreshTrends()
-            3 -> refreshTrips()
-            2 -> if (shownEvents != m.events.size) { shownEvents = m.events.size; alertsList.removeAllViews(); if (m.events.isEmpty()) alertsList.addView(tv("No events yet.", 20f, DIM)); for (e in m.events.reversed()) alertsList.addView(eventRow(e), vl(WRAP, px(16f))) }
-            4 -> diag.text = report()
+        hdrAdapter.text = if (compact) (if (good) "${fmt(Stat.rate, 1)}/s" else Stat.state.take(16)) else (if (good) "Adapter connected, ${fmt(Stat.rate, 1)} reads per second" else Stat.state) + "   " + SimpleDateFormat("h:mm a", Locale.US).format(Date())
+        navItems[tabKeys.indexOf("alerts")].text = if (n > 0) "Alerts ($n)" else "Alerts"
+        when (tabKeys[tab]) {
+            "drive" -> refreshDrive()
+            "trends" -> refreshTrends()
+            "trips" -> refreshTrips()
+            "sensors" -> dSens.text = sensText()
+            "alerts" -> if (shownEvents != m.events.size) { shownEvents = m.events.size; alertsList.removeAllViews(); if (m.events.isEmpty()) alertsList.addView(tv("No events yet.", 20f, DIM)); for (e in m.events.reversed()) alertsList.addView(eventRow(e), vl(WRAP, px(16f))) }
+            "settings" -> diag.text = report()
         }
     }
 
@@ -518,6 +601,12 @@ class MainActivity : Activity() {
         dTrimNote.setTextColor(if (!lm.isNaN() && lm >= 10) AMBER else DIM)
         dEvents.removeAllViews(); for (e in m.events.reversed().take(3)) dEvents.addView(eventRow(e), vl(WRAP, px(10f)))
         if (m.events.isEmpty()) dEvents.addView(tv("No events yet.", 17f, DIM))
+        dExt?.text = extLine()
+    }
+
+    private fun extLine(): String {
+        val e = Ext
+        return "Out ${fmt(e.outF)}°F   Alt ${fmt(e.altFt)} ft   Grade ${fmt(e.gradePct, 1, true)} %"
     }
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
@@ -583,7 +672,7 @@ class MainActivity : Activity() {
         val up = if (s.startedAt > 0 && s.state != "Stopped") (now - s.startedAt) / 1000 else 0
         val age = if (s.lastOkAt > 0) (now - s.lastOkAt) / 1000.0 else -1.0
         return buildString {
-            append("OBD Monitor v1.6\nMarks: ${Stat.marks}   Polling paused: ${if (Stat.paused) "yes" else "no"}\nUpload: ${Uploader.status}\nUpdate: ${Updater.status}\nState: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")} (${prefs.getString("mode", "ble")})  ${s.adapter}\nProtocol: ${s.protocol}   PIDs: ${s.pids}   Auto BT: ${if (prefs.getBoolean("autoBt", true)) "on" else "off"}\n")
+            append("OBD Monitor v1.7   window: ${if (compact) "narrow (split screen)" else "full"}\nSensors: GPS ${Ext.gpsState}; weather ${Ext.weatherState}; iPhone receiver ${Ext.serverState}\nMarks: ${Stat.marks}   Polling paused: ${if (Stat.paused) "yes" else "no"}\nUpload: ${Uploader.status}\nUpdate: ${Updater.status}\nState: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")} (${prefs.getString("mode", "ble")})  ${s.adapter}\nProtocol: ${s.protocol}   PIDs: ${s.pids}   Auto BT: ${if (prefs.getBoolean("autoBt", true)) "on" else "off"}\n")
             append("Service up: ${up / 60} min ${up % 60} s   unexpected restarts: ${s.restarts}\n")
             append("Reads per second: ${"%.1f".format(s.rate)}   avg reply: ${s.avgMs} ms\n")
             append("Requests: ${s.req}   failed: ${s.fail}\nLink drops: ${s.drops}   longest gap: ${"%.1f".format(s.maxGap / 1000.0)} s   last outage: ${"%.1f".format(s.lastOutage)} s\n")

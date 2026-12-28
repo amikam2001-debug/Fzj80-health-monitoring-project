@@ -31,3 +31,10 @@ Settings > "Upload setup" takes a repo (`owner/name`) and a fine-grained token. 
 
 ## v1.3: updates
 Each build is signed with a fixed key (GitHub secrets KEYSTORE_B64 and KEYSTORE_PASSWORD) and published as a release named build-N. The app checks the releases every 2 hours when online and offers a one-tap install.
+
+## v1.7: split screen, sensors, quieter retries
+- Split screen: in a window narrower than about 960 px the app shows a compact one-column Drive page plus Sensors, Alerts and Settings. On the unit: Recent Apps > three dots on the app card > Split to Left/Right, with ZLINK (CarPlay) in the other half. The Floating status (Settings) also draws over a full-screen CarPlay: three lines with coolant, battery, mpg, load, alert state, outside temperature and road grade; "move to next corner" changes its place.
+- Sensors tab: the unit's GPS (altitude, road grade, speed), outside temperature and air pressure from the internet (Open-Meteo, position rounded to about 10 km), and values pushed by the iPhone (altitude, temperature, battery) to a small receiver on port 8765 that needs the 6-digit PIN shown on the page. GPS position is never written to the logs, only altitude, grade and accuracy.
+- Bluetooth: the app keeps switching the unit's radio back on (one try per 20 s, one per minute after 3 minutes without data) so the iPhone can always reconnect. When the adapter is unplugged it retries slowly (up to every 30 s) and logs only a few of the failures.
+- Values that cannot be real (O2 sensor stuck at 1.245 V, timing below -15 degrees, speed over 220 km/h) are logged as `reject` and not used.
+- "Upload logs now" shows the real result (uploaded, waiting for internet, or the error).
