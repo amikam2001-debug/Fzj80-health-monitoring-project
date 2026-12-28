@@ -2,22 +2,16 @@ package com.example.obdmonitor
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.content.SharedPreferences
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
-import android.net.Uri
-import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.os.Looper
 import org.json.JSONObject
 import java.net.HttpURLConnection
-import java.net.ServerSocket
-import java.net.Socket
 import java.net.URL
 
-/** Readings that do not come from the OBD adapter: the unit's own GPS (altitude, road grade), outside temperature from the internet,
- *  and values pushed by the iPhone (see the Sensors tab).
+/** Readings that do not come from the OBD adapter: the unit's own GPS (altitude, road grade, speed) and outside temperature from the internet.
  *  Privacy: GPS position never goes into the log files. Only altitude, grade and accuracy do. */
 object Ext {
     // unit GPS
@@ -25,17 +19,12 @@ object Ext {
     @Volatile var altFt = Double.NaN; @Volatile var gradePct = Double.NaN; @Volatile var gpsMph = Double.NaN
     // internet weather
     @Volatile var outF = Double.NaN; @Volatile var pressHpa = Double.NaN; @Volatile var weatherAt = 0L; @Volatile var weatherState = "not fetched yet"
-    // iPhone
-    @Volatile var phoneAt = 0L; @Volatile var phoneAltFt = Double.NaN; @Volatile var phoneTempF = Double.NaN
-    @Volatile var phoneBaro = Double.NaN; @Volatile var phoneBat = Double.NaN; @Volatile var phoneCount = 0
-    @Volatile var serverState = "off"
 
     private var lat = Double.NaN; private var lon = Double.NaN
     private var lm: LocationManager? = null
     private var altSmooth = Double.NaN
     private val track = ArrayList<DoubleArray>()      // distance in metres, smoothed altitude in metres
     private var cumM = 0.0; private var lastLocAt = 0L
-    private var srv: ServerSocket? = null
     @Volatile private var weatherBusy = false
 
     private val gpsL = object : LocationListener {
@@ -104,63 +93,9 @@ object Ext {
         }.start()
     }
 
-    /* ---------- receiver for values pushed by the iPhone ---------- */
-    const val PORT = 8765
-    fun pin(p: SharedPreferences): String {
-        var k = p.getString("phone_pin", null)
-        if (k == null) { k = (100000 + java.security.SecureRandom().nextInt(900000)).toString(); p.edit().putString("phone_pin", k).apply() }
-        return k
-    }
-
-    fun ip(ctx: Context): String {
-        return try {
-            val i = (ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager).connectionInfo.ipAddress
-            if (i == 0) "(not on Wi-Fi)" else "${i and 255}.${(i shr 8) and 255}.${(i shr 16) and 255}.${(i shr 24) and 255}"
-        } catch (_: Exception) { "?" }
-    }
-
-    fun startServer(p: SharedPreferences) {
-        if (srv != null) return
-        val pin = pin(p)
-        Thread {
-            try {
-                val s = ServerSocket(PORT); srv = s; serverState = "listening on port $PORT"
-                while (true) { val c = s.accept(); try { handle(c, pin) } catch (_: Exception) {} finally { try { c.close() } catch (_: Exception) {} } }
-            } catch (e: Exception) { if (srv != null) serverState = "server stopped: ${e.javaClass.simpleName}" }
-        }.start()
-    }
-
-    fun stopServer() { try { srv?.close() } catch (_: Exception) {}; srv = null; serverState = "off" }
-
-    private fun num(u: Uri, k: String, lo: Double, hi: Double): Double? = u.getQueryParameter(k)?.toDoubleOrNull()?.takeIf { it in lo..hi }
-
-    /** One GET request per connection, for example  http://UNIT-IP:8765/p?k=123456&alt=312&temp=54&baro=1013&bat=80
-     *  Only a few plain numbers are accepted. Nothing else is read, run or stored. */
-    private fun handle(c: Socket, pin: String) {
-        c.soTimeout = 3000
-        val line = c.getInputStream().bufferedReader().readLine() ?: return
-        val parts = line.split(" ")
-        var ok = false
-        if (parts.size >= 2 && parts[0] == "GET" && parts[1].startsWith("/p")) {
-            val u = Uri.parse("http://x" + parts[1])
-            if (u.getQueryParameter("k") == pin) {
-                num(u, "alt", -2000.0, 30000.0)?.let { phoneAltFt = it }
-                num(u, "altm", -600.0, 9000.0)?.let { phoneAltFt = it * 3.28084 }
-                num(u, "temp", -80.0, 160.0)?.let { phoneTempF = it }
-                num(u, "tempc", -60.0, 70.0)?.let { phoneTempF = it * 9.0 / 5.0 + 32.0 }
-                num(u, "baro", 300.0, 1100.0)?.let { phoneBaro = it }
-                num(u, "bat", 0.0, 100.0)?.let { phoneBat = it }
-                phoneAt = System.currentTimeMillis(); phoneCount++; ok = true
-            }
-        }
-        if (!ok) Thread.sleep(1000)           // wrong PIN: answer slowly, so guessing is pointless
-        val body = if (ok) "ok" else "no"
-        c.getOutputStream().write("HTTP/1.1 ${if (ok) "200 OK" else "403 Forbidden"}\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body".toByteArray())
-    }
-
     /** Short text for the log: no position, only altitude and the like. */
     fun logText(): String {
         fun f(d: Double, fmt: String) = if (d.isNaN()) "-" else fmt.format(d)
-        return "ext gpsAcc=${f(gpsAcc, "%.0f")} alt=${f(altFt, "%.0f")}ft grade=${f(gradePct, "%.1f")}% out=${f(outF, "%.0f")}F press=${f(pressHpa, "%.0f")}hPa phone(alt=${f(phoneAltFt, "%.0f")}ft temp=${f(phoneTempF, "%.0f")}F baro=${f(phoneBaro, "%.0f")} bat=${f(phoneBat, "%.0f")}%, age=${if (phoneAt == 0L) "-" else ((System.currentTimeMillis() - phoneAt) / 1000).toString() + "s"})"
+        return "ext gpsAcc=${f(gpsAcc, "%.0f")} alt=${f(altFt, "%.0f")}ft grade=${f(gradePct, "%.1f")}% out=${f(outF, "%.0f")}F press=${f(pressHpa, "%.0f")}hPa"
     }
 }

@@ -155,7 +155,6 @@ class ObdService : Service() {
         registerReceiver(btEvents, IntentFilter().apply { addAction(BluetoothDevice.ACTION_ACL_CONNECTED); addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED); addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
             for (a in listOf("android.bluetooth.a2dp.profile.action.CONNECTION_STATE_CHANGED", "android.bluetooth.a2dp.profile.action.PLAYING_STATE_CHANGED", "android.bluetooth.headset.profile.action.CONNECTION_STATE_CHANGED", "android.bluetooth.headset.profile.action.AUDIO_STATE_CHANGED", "android.net.wifi.WIFI_STATE_CHANGED", "android.net.wifi.STATE_CHANGE", "android.media.AUDIO_BECOMING_NOISY")) addAction(a) })
         registerReceiver(cmdRx, IntentFilter().apply { addAction(ACT_MARK); addAction(ACT_PAUSE) })
-        if (prefs.getBoolean("phoneSrv", true)) Ext.startServer(prefs)
         ui.post { Ext.startGps(this) }
         Thread { loop() }.start()
         Thread { heartbeat() }.start()
@@ -394,21 +393,25 @@ class ObdService : Service() {
             val now = System.currentTimeMillis()
             while (okTimes.peek()?.let { it < now - 10000 } == true) okTimes.poll()
             Stat.rate = okTimes.size / 10.0
-            try { Monitor.tick(now) } catch (e: Exception) { event("monitor error ${e.message}") }
+            val gpsFresh = Ext.gpsOn && now - Ext.gpsFixAt < 2500
+            try { Monitor.tick(now, if (gpsFresh) Ext.gpsMph else Double.NaN, if (gpsFresh) Ext.gpsAcc else Double.NaN) } catch (e: Exception) { event("monitor error ${e.message}") }
             if (n % 2 == 0) getSystemService(NotificationManager::class.java).notify(1, note(overlayText()))
             ui.post { syncOverlay() }
             if (n % 7200 == 120) Updater.checkAsync(this, prefs)
             if (n % 5 == 0) snap()
             if (n % 30 == 2 && !Ext.gpsOn) ui.post { Ext.startGps(this) }
             if (n % 600 == 20) Ext.weatherAsync(this)
-            if (n % 10 == 3 && (Ext.gpsOn || Ext.phoneAt > 0 || !Ext.outF.isNaN())) event(Ext.logText())
+            if (n % 10 == 3 && (Ext.gpsOn || !Ext.outF.isNaN())) event(Ext.logText())
             if (n % 120 == 60) Uploader.runAsync(this, prefs, File(getExternalFilesDir(null), "logs"))
             if (++n % 10 == 0) event("hb")      // heartbeat gaps in the log reveal a frozen or killed app
             synchronized(this) { try { log?.flush() } catch (e: Exception) {} }
         }
     }
 
-    private fun overlayText() = "OBD ${Stat.state}  ${"%.1f".format(Stat.rate)}/s  err ${Stat.fail}  ${Stat.values["Speed"] ?: ""}  ${Stat.values["Coolant"] ?: ""}"
+    private fun overlayText(): String {
+        val m = Monitor
+        return "OBD ${Stat.state}  ${"%.1f".format(Stat.rate)}/s  err ${Stat.fail}  ${if (m.mph.isNaN()) "" else "%.0f mph".format(m.mph)}  ${if (m.coolantF.isNaN()) "" else "%.0f \u00B0F".format(m.coolantF)}"
+    }
 
     /** Floating status over CarPlay: three short lines of the most useful numbers. */
     private fun overlayBig(): String {
@@ -442,7 +445,7 @@ class ObdService : Service() {
         try { unregisterReceiver(cmdRx) } catch (e: Exception) {}
         try { sock?.close() } catch (e: Exception) {}
         prefs.edit().putBoolean("clean", true).apply()         // a normal stop
-        Ext.stopGps(); Ext.stopServer()
+        Ext.stopGps()
         event("service_stop"); try { log?.close() } catch (e: Exception) {}
         try { gatt?.close() } catch (e: Exception) {}
         overlay?.let { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it) }; overlay = null

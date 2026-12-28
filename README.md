@@ -38,3 +38,10 @@ Each build is signed with a fixed key (GitHub secrets KEYSTORE_B64 and KEYSTORE_
 - Bluetooth: the app keeps switching the unit's radio back on (one try per 20 s, one per minute after 3 minutes without data) so the iPhone can always reconnect. When the adapter is unplugged it retries slowly (up to every 30 s) and logs only a few of the failures.
 - Values that cannot be real (O2 sensor stuck at 1.245 V, timing below -15 degrees, speed over 220 km/h) are logged as `reject` and not used.
 - "Upload logs now" shows the real result (uploaded, waiting for internet, or the error).
+
+## v1.8: tire correction, honest counting
+- The iPhone receiver from v1.7 is removed. The unit's GPS and the internet weather stay.
+- Tire correction: speed, miles and MPG are multiplied by a factor that starts at 1.05 (LT285/75R16 against stock). It follows GPS by at most 0.01 per step. A step needs 5 minutes of samples (collected across trips) with speed above 50 mph, less than 2 mph change over 20 s and GPS accuracy better than 15 m. Limits 0.95 to 1.15. Reset on the Sensors tab. More than 2 % away from 1.05 raises a Watch alert.
+- Miles and fuel are counted by real elapsed time.
+- When a reading stops arriving it shows "--" and is not counted. A trip ends 30 s after the engine stops, or after 5 minutes without data.
+- Highway: a 60 s block averaging 50 mph or more that never drops below 40 mph. Otherwise city.

@@ -416,6 +416,7 @@ class MainActivity : Activity() {
             "coolant" in t -> "When it is safe, stop and let the engine cool. Check the coolant level, the fan and the belts. Do not open the cap while hot."
             "voltage" in t -> "Check the battery terminals, the drive belt and the alternator."
             "trouble code" in t -> "Look up the code. Clear it only after the cause is fixed."
+            "tire speed" in t -> "Check the tire pressures and that the tire size has not changed. Check that the GPS antenna has a clear view of the sky. You can reset the factor on the Sensors tab."
             else -> ""
         }
         AlertDialog.Builder(this).setTitle("${e.level}: ${e.text}").setMessage(SimpleDateFormat("MMM d, h:mm:ss a", Locale.US).format(Date(e.t)) + (if (hint.isEmpty()) "" else "\n\nWhat to check: $hint")).setPositiveButton("Close", null).show()
@@ -433,18 +434,16 @@ class MainActivity : Activity() {
         sv.addView(alertsList); return sv
     }
 
-    /* ---------- Sensors tab: unit GPS, weather, values pushed by the iPhone ---------- */
+    /* ---------- Sensors tab: unit GPS, weather, tire speed factor ---------- */
     private fun sensorsView(): View {
         val sv = ScrollView(this); val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(if (compact) 14f else 28f), px(16f), px(if (compact) 14f else 28f), px(16f)) }
-        val c = card(); c.addView(tv("Position, weather and iPhone", 18f, DIM))
+        val c = card(); c.addView(tv("Position, weather and tire factor", 18f, DIM))
         dSens = tv("", if (compact) 16f else 19f, INK).apply { typeface = Typeface.MONOSPACE }; c.addView(dSens, vl(WRAP, px(10f)))
         col.addView(c, vl(WRAP))
         fun btn(t: String, f: () -> Unit) { col.addView(Button(this).apply { text = t; setOnClickListener { f() } }) }
         btn("Allow location (unit GPS)") { askLocation(true) }
         btn("Update weather now") { Ext.weatherAsync(this); toast("Asking the internet... see this page") }
-        btn("iPhone setup steps") { phoneHelp() }
-        btn("iPhone receiver on/off") { val v = !prefs.getBoolean("phoneSrv", true); prefs.edit().putBoolean("phoneSrv", v).apply(); if (v) Ext.startServer(prefs) else Ext.stopServer(); toast("iPhone receiver " + if (v) "on" else "off") }
-        btn("New PIN for the iPhone") { prefs.edit().remove("phone_pin").apply(); Ext.stopServer(); if (prefs.getBoolean("phoneSrv", true)) Ext.startServer(prefs); toast("New PIN: ${Ext.pin(prefs)}. Change it in the iPhone shortcut too.") }
+        btn("Reset tire factor to 1.05") { AlertDialog.Builder(this).setTitle("Reset the tire factor?").setMessage("It goes back to 1.05 and the GPS samples collected so far are cleared.").setPositiveButton("Yes") { _, _ -> Monitor.resetTire() }.setNegativeButton("Cancel", null).show() }
         sv.addView(col); return sv
     }
 
@@ -455,25 +454,9 @@ class MainActivity : Activity() {
         return buildString {
             append("UNIT GPS\n  ${e.gpsState}\n  altitude ${d(e.altFt, 0, " ft")}   grade ${d(e.gradePct, 1, " %")}\n  GPS speed ${d(e.gpsMph, 0, " mph")}   last fix ${age(e.gpsFixAt)}\n\n")
             append("WEATHER (internet)\n  outside ${d(e.outF, 0, " F")}   pressure ${d(e.pressHpa, 0, " hPa")}\n  ${e.weatherState}   updated ${age(e.weatherAt)}\n\n")
-            append("IPHONE (pushed by a shortcut)\n  last values ${age(e.phoneAt)}   count ${e.phoneCount}\n  altitude ${d(e.phoneAltFt, 0, " ft")}   temp ${d(e.phoneTempF, 0, " F")}\n  pressure ${d(e.phoneBaro, 0, " hPa")}   battery ${d(e.phoneBat, 0, " %")}\n\n")
-            append("RECEIVER\n  ${e.serverState}\n  http://${e.ip(this@MainActivity)}:${Ext.PORT}/p?k=${Ext.pin(prefs)}")
+            append("TIRE SPEED FACTOR\n  ${String.format(Locale.US, "%.3f", Tire.factor)}${if (Tire.flagged()) "   (more than 2 % from 1.05)" else ""}\n  speed: truck ${d(Monitor.rawMph, 0, " mph")}, corrected ${d(Monitor.mph, 0, " mph")}\n")
+            append("  steady GPS samples ${Tire.seconds} of ${Tire.NEEDED} s for the next step\n  last measured ${d(Tire.lastMeasured, 3)}")
         }
-    }
-
-    private fun phoneHelp() {
-        val url = "http://${Ext.ip(this)}:${Ext.PORT}/p?k=${Ext.pin(prefs)}"
-        AlertDialog.Builder(this).setTitle("Send iPhone values to the unit").setMessage(
-            "An Android app cannot read the iPhone's sensors by itself. The iPhone has to send them.\n\n" +
-            "1. iPhone Hotspot on, the unit joined to it (this is how logs upload too).\n" +
-            "2. Shortcuts app > new shortcut with these actions:\n" +
-            "   Get Current Location > Get Details of Locations (Altitude)\n" +
-            "   Get Battery Level\n" +
-            "   Get Contents of URL (GET):\n   $url&altm=<Altitude>&bat=<Battery Level>\n" +
-            "   (optional &tempc=<outside temperature from Get Current Weather>)\n" +
-            "3. Shortcuts > Automation > CarPlay connects > Run Immediately, and put the steps inside Repeat with Wait 30 seconds.\n" +
-            "4. Allow Local Network for Shortcuts on the iPhone when asked.\n\n" +
-            "The unit address changes if the hotspot gives it a new one; check this page. Values are only accepted with the PIN. This is untested on your truck: tell me what the Sensors page shows."
-        ).setPositiveButton("OK", null).show()
     }
 
     private fun askLocation(manual: Boolean) {
@@ -543,7 +526,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume(); h.post(tick)
-        if (Updater.readyFile != null && !updatePrompted && (Monitor.mph.isNaN() || Monitor.mph < 1.0)) {      // only when parked
+        if (Updater.readyFile != null && !updatePrompted && (Monitor.mph.isNaN() || Monitor.mph < 1.0) && !(Ext.gpsMph > 3.0 && System.currentTimeMillis() - Ext.gpsFixAt < 10000)) {      // only when parked
             updatePrompted = true
             AlertDialog.Builder(this).setTitle("App update ready").setMessage("${Updater.readyName} is downloaded. Install now? Android will ask you to confirm.")
                 .setPositiveButton("Install") { _, _ -> if (!Updater.install(this)) Toast.makeText(this, "Allow installs from this app, then tap Install again in Settings", Toast.LENGTH_LONG).show() }
@@ -672,7 +655,7 @@ class MainActivity : Activity() {
         val up = if (s.startedAt > 0 && s.state != "Stopped") (now - s.startedAt) / 1000 else 0
         val age = if (s.lastOkAt > 0) (now - s.lastOkAt) / 1000.0 else -1.0
         return buildString {
-            append("OBD Monitor v1.7   window: ${if (compact) "narrow (split screen)" else "full"}\nSensors: GPS ${Ext.gpsState}; weather ${Ext.weatherState}; iPhone receiver ${Ext.serverState}\nMarks: ${Stat.marks}   Polling paused: ${if (Stat.paused) "yes" else "no"}\nUpload: ${Uploader.status}\nUpdate: ${Updater.status}\nState: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")} (${prefs.getString("mode", "ble")})  ${s.adapter}\nProtocol: ${s.protocol}   PIDs: ${s.pids}   Auto BT: ${if (prefs.getBoolean("autoBt", true)) "on" else "off"}\n")
+            append("OBD Monitor v1.8   window: ${if (compact) "narrow (split screen)" else "full"}\nSensors: GPS ${Ext.gpsState}; weather ${Ext.weatherState}\nMarks: ${Stat.marks}   Polling paused: ${if (Stat.paused) "yes" else "no"}\nUpload: ${Uploader.status}\nUpdate: ${Updater.status}\nState: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")} (${prefs.getString("mode", "ble")})  ${s.adapter}\nProtocol: ${s.protocol}   PIDs: ${s.pids}   Auto BT: ${if (prefs.getBoolean("autoBt", true)) "on" else "off"}\n")
             append("Service up: ${up / 60} min ${up % 60} s   unexpected restarts: ${s.restarts}\n")
             append("Reads per second: ${"%.1f".format(s.rate)}   avg reply: ${s.avgMs} ms\n")
             append("Requests: ${s.req}   failed: ${s.fail}\nLink drops: ${s.drops}   longest gap: ${"%.1f".format(s.maxGap / 1000.0)} s   last outage: ${"%.1f".format(s.lastOutage)} s\n")

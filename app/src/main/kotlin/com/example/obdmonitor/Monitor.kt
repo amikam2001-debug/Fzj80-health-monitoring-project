@@ -15,6 +15,9 @@ object Monitor {
     @Volatile var load = Double.NaN; @Volatile var iatF = Double.NaN; @Volatile var stft = Double.NaN
     @Volatile var ltft = Double.NaN; @Volatile var maf = Double.NaN; @Volatile var volts = Double.NaN
     @Volatile var instMpg = Double.NaN
+    @Volatile var rawMph = Double.NaN          // as the truck reports it, before the tire factor
+    private val seen = HashMap<String, Long>()  // when each value last arrived
+    private var lastTick = 0L; private var winT = 0.0; private var winMin = 999.0; private var lastTireSave = 0L
     @Volatile var tripMiles = 0.0; @Volatile var tripGal = 0.0
     @Volatile var cityMiles = 0.0; @Volatile var cityGal = 0.0; @Volatile var hwyMiles = 0.0; @Volatile var hwyGal = 0.0
     @Volatile var fuelUsed = 0.0
@@ -34,10 +37,15 @@ object Monitor {
     private val clearSince = HashMap<String, Long>()
     private var prefs: SharedPreferences? = null
     private var wasOn = false; private var lastRun = 0L; private var warmDone = false; private var startAt = 0L
-    private var winMiles = 0.0; private var winGal = 0.0; private var winSec = 0; private var lastSave = 0L
+    private var winMiles = 0.0; private var winGal = 0.0; private var lastSave = 0L
     private var loadedSum = 0.0; private var loadedN = 0; private var voltSum = 0.0; private var voltN = 0; private var tripAlerts = 0
 
-    fun init(p: SharedPreferences) { prefs = p; fuelUsed = p.getFloat("fuelUsed", 0f).toDouble() }
+    fun init(p: SharedPreferences) {
+        prefs = p; fuelUsed = p.getFloat("fuelUsed", 0f).toDouble()
+        Tire.restore(p.getFloat("tireF", Tire.START.toFloat()).toDouble(), p.getFloat("tireObd", 0f).toDouble(), p.getFloat("tireGps", 0f).toDouble(), p.getInt("tireN", 0))
+    }
+    private fun saveTire() { prefs?.edit()?.putFloat("tireF", Tire.factor.toFloat())?.putFloat("tireObd", Tire.sumObd.toFloat())?.putFloat("tireGps", Tire.sumGps.toFloat())?.putInt("tireN", Tire.seconds)?.apply() }
+    fun resetTire() { Tire.reset(); saveTire(); addEvent("Info", "Tire speed factor reset to 1.05") }
     fun history(): List<Pair<Long, Double>> = synchronized(hist) { ArrayList(hist) }
     fun tripMpg() = if (tripGal > 0.02) tripMiles / tripGal else Double.NaN
     fun cityMpg() = if (cityGal > 0.02) cityMiles / cityGal else Double.NaN
@@ -58,11 +66,12 @@ object Monitor {
         logger?.invoke("""{"t":$now,"ev":"alert","level":"$level","text":"${text.replace('"', ' ')}"}""")
     }
 
-    fun update(pid: String, b: IntArray, now: Long) {
+    @Synchronized fun update(pid: String, b: IntArray, now: Long) {
+        seen[pid] = now
         when (pid) {
             "05" -> { coolantF = (b[0] - 40) * 9 / 5.0 + 32; synchronized(hist) { hist.add(now to coolantF); while (hist.isNotEmpty() && hist[0].first < now - 1800000) hist.removeAt(0) } }
             "0C" -> rpm = ((b[0] * 256 + b[1]) / 4).toDouble()
-            "0D" -> mph = b[0] * 0.621371
+            "0D" -> { rawMph = b[0] * 0.621371; mph = rawMph * Tire.factor }
             "04" -> load = b[0] * 100 / 255.0
             "0F" -> iatF = (b[0] - 40) * 9 / 5.0 + 32
             "06" -> stft = b[0] * 100 / 128.0 - 100
@@ -70,7 +79,21 @@ object Monitor {
             "10" -> maf = (b[0] * 256 + b[1]) / 100.0
         }
     }
-    fun voltage(s: String) { Regex("[0-9]+(\\.[0-9]+)?").find(s)?.value?.toDoubleOrNull()?.let { volts = it } }
+    @Synchronized fun voltage(s: String, now: Long = System.currentTimeMillis()) { Regex("[0-9]+(\\.[0-9]+)?").find(s)?.value?.toDoubleOrNull()?.let { volts = it; seen["V"] = now } }
+
+    /** Values that have not been refreshed are cleared, so the screens show "--" and nothing is counted from old readings. */
+    @Synchronized fun expire(now: Long) {
+        fun old(key: String, maxMs: Long) = seen[key]?.let { now - it > maxMs } ?: false
+        if (old("0D", 5000)) { rawMph = Double.NaN; mph = Double.NaN; instMpg = Double.NaN }
+        if (old("10", 5000)) { maf = Double.NaN; instMpg = Double.NaN }
+        if (old("0C", 5000)) rpm = Double.NaN
+        if (old("06", 5000)) stft = Double.NaN
+        if (old("04", 10000)) load = Double.NaN
+        if (old("05", 30000)) coolantF = Double.NaN
+        if (old("0F", 30000)) iatF = Double.NaN
+        if (old("07", 30000)) ltft = Double.NaN
+        if (old("V", 90000)) volts = Double.NaN
+    }
 
     @Synchronized fun setCodes(stored: List<String>, pending: List<String>) {
         val old = (storedCodes ?: emptyList()) + pendingCodes
@@ -81,7 +104,8 @@ object Monitor {
         if (pending.isNotEmpty() && stored.isEmpty()) active["dtcp"] = "Warn" else active.remove("dtcp")
     }
 
-    private fun check(key: String, cond: Boolean, holdMs: Long, level: String, text: String, now: Long) {
+    private fun check(key: String, cond: Boolean, holdMs: Long, level: String, text: String, now: Long, known: Boolean = true) {
+        if (!known) { since.remove(key); clearSince.remove(key); return }      // no reading is not the same as back to normal
         if (cond) {
             clearSince.remove(key); val s = since.getOrPut(key) { now }
             if (!active.containsKey(key) && now - s >= holdMs) { active[key] = level; addEvent(level, text) }
@@ -165,7 +189,18 @@ object Monitor {
     }
 
     /** Called once per second. */
-    @Synchronized fun tick(now: Long) {
+    @Synchronized fun tick(now: Long, gpsMph: Double = Double.NaN, gpsAccM: Double = Double.NaN) {
+        // real time since the last tick; a clock jump or a long freeze never adds more than 3 s
+        val dtSec = if (lastTick == 0L) 1.0 else ((now - lastTick) / 1000.0).coerceIn(0.0, 3.0)
+        lastTick = now
+        expire(now)
+        if (Tire.sample(rawMph, gpsMph, gpsAccM)) {
+            saveTire()
+            logger?.invoke("""{"t":$now,"ev":"tire","factor":${"%.3f".format(Locale.US, Tire.factor)},"measured":${"%.3f".format(Locale.US, Tire.lastMeasured)}}""")
+        } else if (now - lastTireSave > 30000) { lastTireSave = now; saveTire() }
+        val tf = Tire.flagged()
+        if (tf && !active.containsKey("tire")) { active["tire"] = "Watch"; addEvent("Watch", "Tire speed factor is ${"%.3f".format(Locale.US, Tire.factor)}, more than 2 % from 1.05") }
+        if (!tf && active.containsKey("tire")) { active.remove("tire"); addEvent("Info", "Tire speed factor back within 2 % of 1.05") }
         val on = rpm > 300
         if (on) {
             lastRun = now
@@ -173,12 +208,14 @@ object Monitor {
                 wasOn = true; tripOn = true; startAt = now; tripStartAt = now; warmDone = false; warmSecs = -1; warmFromF = coolantF; peakF = 0.0
                 tripMiles = 0.0; tripGal = 0.0; cityMiles = 0.0; cityGal = 0.0; hwyMiles = 0.0; hwyGal = 0.0
                 loadedSum = 0.0; loadedN = 0; voltSum = 0.0; voltN = 0; tripAlerts = 0; netWin.clear()
+                winMiles = 0.0; winGal = 0.0; winT = 0.0; winMin = 999.0
                 for (i in 0..3) { bucketSum[i] = 0.0; bucketN[i] = 0 }
                 if (offWin.isNotEmpty()) restVolts = offWin.sorted()[offWin.size / 2]
             }
         } else {
-            if (wasOn && now - lastRun > 30000) { wasOn = false; finishTrip() }
-            if (!volts.isNaN()) { offWin.add(volts); if (offWin.size > 20) offWin.removeAt(0) }
+            // engine known to be off: end the trip after 30 s. No data at all (adapter dropped): wait 5 minutes.
+            if (wasOn && now - lastRun > (if (rpm.isNaN()) 300000 else 30000)) { wasOn = false; finishTrip() }
+            if (!volts.isNaN() && !(wasOn && rpm.isNaN())) { offWin.add(volts); if (offWin.size > 20) offWin.removeAt(0) }
             return
         }
         if (!coolantF.isNaN() && coolantF > peakF) peakF = coolantF
@@ -187,14 +224,18 @@ object Monitor {
             if (!warmFromF.isNaN() && warmFromF < 150) { warmSecs = (now - startAt) / 1000; addEvent("Info", "Warm-up done in ${fmtT(warmSecs)}, from ${warmFromF.toInt()} °F") }
         }
         val trims = (if (stft.isNaN()) 0.0 else stft) + (if (ltft.isNaN()) 0.0 else ltft)
+        val fresh = !mph.isNaN() && !maf.isNaN()          // count miles and fuel only while both are current
         val gph = if (maf.isNaN()) 0.0 else maf * 0.0875 * (1 + trims / 100)     // 14.7:1 air-fuel ratio, 2,800 g per gallon
         val speed = if (mph.isNaN()) 0.0 else mph
-        val dt = 1.0 / 3600
-        tripGal += gph * dt; tripMiles += speed * dt; fuelUsed += gph * dt
-        winGal += gph * dt; winMiles += speed * dt; winSec++
-        if (winSec >= 60) {
-            if (winMiles * 60 >= 50) { hwyMiles += winMiles; hwyGal += winGal } else { cityMiles += winMiles; cityGal += winGal }
-            winMiles = 0.0; winGal = 0.0; winSec = 0
+        if (fresh) {
+            val dt = dtSec / 3600
+            tripGal += gph * dt; tripMiles += speed * dt; fuelUsed += gph * dt
+            winGal += gph * dt; winMiles += speed * dt; winT += dtSec; winMin = minOf(winMin, speed)
+        }
+        if (winT >= 60) {
+            // highway: the 60 s average is 50 mph or more and speed never fell below 40 mph
+            if (winMiles * 3600 / winT >= 50 && winMin >= 40) { hwyMiles += winMiles; hwyGal += winGal } else { cityMiles += winMiles; cityGal += winGal }
+            winMiles = 0.0; winGal = 0.0; winT = 0.0; winMin = 999.0
         }
         val inst = if (speed >= 3 && gph > 0.2) speed / gph else Double.NaN
         instMpg = if (inst.isNaN()) Double.NaN else if (instMpg.isNaN()) inst else instMpg * 0.7 + inst * 0.3
@@ -206,10 +247,10 @@ object Monitor {
             if (load >= 25 && speed >= 3) { loadedSum += stft + ltft; loadedN++; netWin.add(stft + ltft); if (netWin.size > 60) netWin.removeAt(0) }
         }
         val nm = if (netWin.size >= 20) netWin.average() else 0.0
-        check("cool_crit", !coolantF.isNaN() && coolantF >= 220, 30000, "Critical", "Coolant reached 220 °F. Stop safely and check", now)
-        check("cool_warn", !coolantF.isNaN() && coolantF >= 210, 60000, "Warn", "Coolant above 210 °F", now)
-        check("trim", nm >= if (active.containsKey("trim")) 7.0 else 10.0, 0, "Watch", "Net fuel trim above +10 % under load", now)
-        check("volt_low", rpm > 500 && !volts.isNaN() && volts < 13.2, 120000, "Warn", "Charging voltage below 13.2 V", now)
-        check("volt_high", !volts.isNaN() && volts > 15.0, 30000, "Warn", "Charging voltage above 15 V", now)
+        check("cool_crit", !coolantF.isNaN() && coolantF >= 220, 30000, "Critical", "Coolant reached 220 °F. Stop safely and check", now, !coolantF.isNaN())
+        check("cool_warn", !coolantF.isNaN() && coolantF >= 210, 60000, "Warn", "Coolant above 210 °F", now, !coolantF.isNaN())
+        check("trim", nm >= if (active.containsKey("trim")) 7.0 else 10.0, 0, "Watch", "Net fuel trim above +10 % under load", now, !stft.isNaN() && !ltft.isNaN())
+        check("volt_low", rpm > 500 && !volts.isNaN() && volts < 13.2, 120000, "Warn", "Charging voltage below 13.2 V", now, !volts.isNaN())
+        check("volt_high", !volts.isNaN() && volts > 15.0, 30000, "Warn", "Charging voltage above 15 V", now, !volts.isNaN())
     }
 }
