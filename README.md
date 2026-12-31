@@ -39,6 +39,10 @@ Each build is signed with a fixed key (GitHub secrets KEYSTORE_B64 and KEYSTORE_
 - Values that cannot be real (O2 sensor stuck at 1.245 V, timing below -15 degrees, speed over 220 km/h) are logged as `reject` and not used.
 - "Upload logs now" shows the real result (uploaded, waiting for internet, or the error).
 
+## v1.9: trips survive a restart
+- The running trip is saved every 5 s and when the engine stops. After an app or head unit restart it is picked up again, or added to the Trips list if the engine was last running more than 5 minutes ago.
+- A trip left open while the head unit sleeps is closed before a new one starts.
+
 ## v1.8: tire correction, honest counting
 - The iPhone receiver from v1.7 is removed. The unit's GPS and the internet weather stay.
 - Tire correction: speed, miles and MPG are multiplied by a factor that starts at 1.05 (LT285/75R16 against stock). It follows GPS by at most 0.01 per step. A step needs 5 minutes of samples (collected across trips) with speed above 50 mph, less than 2 mph change over 20 s and GPS accuracy better than 15 m. Limits 0.95 to 1.15. Reset on the Sensors tab. More than 2 % away from 1.05 raises a Watch alert.

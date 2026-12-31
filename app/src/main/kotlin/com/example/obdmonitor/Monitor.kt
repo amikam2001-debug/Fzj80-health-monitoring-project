@@ -37,12 +37,38 @@ object Monitor {
     private val clearSince = HashMap<String, Long>()
     private var prefs: SharedPreferences? = null
     private var wasOn = false; private var lastRun = 0L; private var warmDone = false; private var startAt = 0L
-    private var winMiles = 0.0; private var winGal = 0.0; private var lastSave = 0L
+    private var winMiles = 0.0; private var winGal = 0.0; private var lastSave = 0L; private var lastTripSave = 0L
+    private const val TRIP_GAP = 300000L        // 5 minutes without the engine running always means a new trip
     private var loadedSum = 0.0; private var loadedN = 0; private var voltSum = 0.0; private var voltN = 0; private var tripAlerts = 0
 
     fun init(p: SharedPreferences) {
         prefs = p; fuelUsed = p.getFloat("fuelUsed", 0f).toDouble()
         Tire.restore(p.getFloat("tireF", Tire.START.toFloat()).toDouble(), p.getFloat("tireObd", 0f).toDouble(), p.getFloat("tireGps", 0f).toDouble(), p.getInt("tireN", 0))
+        restoreTrip()
+    }
+    /** The running trip is kept in storage, so it is not lost when the app or the head unit restarts before the trip has ended. */
+    private fun saveTrip(now: Long) {
+        lastTripSave = now
+        val o = JSONObject().put("startAt", startAt).put("lastRun", lastRun).put("miles", tripMiles).put("gal", tripGal)
+            .put("cityMiles", cityMiles).put("cityGal", cityGal).put("hwyMiles", hwyMiles).put("hwyGal", hwyGal)
+            .put("winMiles", winMiles).put("winGal", winGal).put("winT", winT).put("winMin", winMin)
+            .put("peakF", peakF).put("warmS", warmSecs).put("warmFrom", nz(warmFromF)).put("warmDone", if (warmDone) 1 else 0)
+            .put("voltSum", voltSum).put("voltN", voltN).put("loadedSum", loadedSum).put("loadedN", loadedN).put("alerts", tripAlerts)
+        prefs?.edit()?.putString("curTrip", o.toString())?.putFloat("fuelUsed", fuelUsed.toFloat())?.apply()
+    }
+    private fun restoreTrip() {
+        if (wasOn) return                                   // still in memory, which is newer than the stored copy
+        val s = prefs?.getString("curTrip", null) ?: return
+        try {
+            val o = JSONObject(s)
+            startAt = o.getLong("startAt"); lastRun = o.getLong("lastRun"); tripMiles = o.getDouble("miles"); tripGal = o.getDouble("gal")
+            cityMiles = o.getDouble("cityMiles"); cityGal = o.getDouble("cityGal"); hwyMiles = o.getDouble("hwyMiles"); hwyGal = o.getDouble("hwyGal")
+            winMiles = o.getDouble("winMiles"); winGal = o.getDouble("winGal"); winT = o.getDouble("winT"); winMin = o.getDouble("winMin")
+            peakF = o.getDouble("peakF"); warmSecs = o.getLong("warmS"); warmFromF = o.getDouble("warmFrom").let { if (it < -900) Double.NaN else it }
+            warmDone = o.getInt("warmDone") == 1; voltSum = o.getDouble("voltSum"); voltN = o.getInt("voltN")
+            loadedSum = o.getDouble("loadedSum"); loadedN = o.getInt("loadedN"); tripAlerts = o.getInt("alerts")
+            tripStartAt = startAt; wasOn = true; tripOn = true
+        } catch (e: Exception) { prefs?.edit()?.remove("curTrip")?.apply() }
     }
     private fun saveTire() { prefs?.edit()?.putFloat("tireF", Tire.factor.toFloat())?.putFloat("tireObd", Tire.sumObd.toFloat())?.putFloat("tireGps", Tire.sumGps.toFloat())?.putInt("tireN", Tire.seconds)?.apply() }
     fun resetTire() { Tire.reset(); saveTire(); addEvent("Info", "Tire speed factor reset to 1.05") }
@@ -122,14 +148,14 @@ object Monitor {
     private fun finishTrip() {
         tripOn = false
         val dur = (lastRun - startAt) / 1000
-        if (dur < 120 && tripMiles < 0.2) return
+        if (dur < 120 && tripMiles < 0.2) { prefs?.edit()?.remove("curTrip")?.apply(); return }
         val o = JSONObject().put("start", startAt).put("dur", dur).put("miles", tripMiles).put("gal", tripGal)
             .put("cityMiles", cityMiles).put("cityGal", cityGal).put("hwyMiles", hwyMiles).put("hwyGal", hwyGal)
             .put("peakF", peakF).put("warmS", warmSecs).put("warmFrom", nz(warmFromF))
             .put("avgV", if (voltN > 0) voltSum / voltN else -999.0).put("net", nz(netLoaded())).put("alerts", tripAlerts)
         val arr = JSONArray(prefs?.getString("trips", "[]") ?: "[]"); arr.put(o)
         val keep = JSONArray(); for (i in maxOf(0, arr.length() - 50) until arr.length()) keep.put(arr.get(i))
-        prefs?.edit()?.putString("trips", keep.toString())?.apply()
+        prefs?.edit()?.putString("trips", keep.toString())?.remove("curTrip")?.apply()
         logger?.invoke("""{"t":${System.currentTimeMillis()},"ev":"trip_end","miles":$tripMiles,"gal":$tripGal}""")
     }
     fun trips(): List<JSONObject> { val a = JSONArray(prefs?.getString("trips", "[]") ?: "[]"); return (0 until a.length()).map { a.getJSONObject(it) } }
@@ -202,7 +228,11 @@ object Monitor {
         if (tf && !active.containsKey("tire")) { active["tire"] = "Watch"; addEvent("Watch", "Tire speed factor is ${"%.3f".format(Locale.US, Tire.factor)}, more than 2 % from 1.05") }
         if (!tf && active.containsKey("tire")) { active.remove("tire"); addEvent("Info", "Tire speed factor back within 2 % of 1.05") }
         val on = rpm > 300
+        // time since the engine was last seen running (negative if the clock was set back)
+        val idle = now - lastRun
+        val longGap = idle > TRIP_GAP || idle < -TRIP_GAP
         if (on) {
+            if (wasOn && longGap) { wasOn = false; finishTrip() }     // the unit slept or restarted: close the old trip first
             lastRun = now
             if (!wasOn) {
                 wasOn = true; tripOn = true; startAt = now; tripStartAt = now; warmDone = false; warmSecs = -1; warmFromF = coolantF; peakF = 0.0
@@ -214,7 +244,8 @@ object Monitor {
             }
         } else {
             // engine known to be off: end the trip after 30 s. No data at all (adapter dropped): wait 5 minutes.
-            if (wasOn && now - lastRun > (if (rpm.isNaN()) 300000 else 30000)) { wasOn = false; finishTrip() }
+            if (wasOn && lastTripSave < lastRun) saveTrip(now)        // engine just stopped: the unit may lose power next
+            if (wasOn && (longGap || (!rpm.isNaN() && idle > 30000))) { wasOn = false; finishTrip() }
             if (!volts.isNaN() && !(wasOn && rpm.isNaN())) { offWin.add(volts); if (offWin.size > 20) offWin.removeAt(0) }
             return
         }
@@ -252,5 +283,6 @@ object Monitor {
         check("trim", nm >= if (active.containsKey("trim")) 7.0 else 10.0, 0, "Watch", "Net fuel trim above +10 % under load", now, !stft.isNaN() && !ltft.isNaN())
         check("volt_low", rpm > 500 && !volts.isNaN() && volts < 13.2, 120000, "Warn", "Charging voltage below 13.2 V", now, !volts.isNaN())
         check("volt_high", !volts.isNaN() && volts > 15.0, 30000, "Warn", "Charging voltage above 15 V", now, !volts.isNaN())
+        if (now - lastTripSave >= 5000) saveTrip(now)
     }
 }
