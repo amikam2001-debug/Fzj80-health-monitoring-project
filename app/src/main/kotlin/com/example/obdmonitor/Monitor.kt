@@ -29,6 +29,7 @@ object Monitor {
     val bucketSum = DoubleArray(4); val bucketN = IntArray(4)        // net fuel trim by engine load: under 20, 20-40, 40-60, 60 and up
     var logger: ((String) -> Unit)? = null
 
+    private val tireSum = DoubleArray(4); private val tireN = IntArray(4)    // tire pressures heard during this trip
     private val hist = ArrayList<Pair<Long, Double>>()
     private val netWin = ArrayList<Double>()
     private val offWin = ArrayList<Double>()
@@ -46,6 +47,7 @@ object Monitor {
         Tire.restore(p.getFloat("tireF", Tire.START.toFloat()).toDouble(), p.getFloat("tireObd", 0f).toDouble(), p.getFloat("tireGps", 0f).toDouble(), p.getInt("tireN", 0))
         restoreTrip()
     }
+    @Synchronized fun tireReading(wheel: Int, psi: Double) { if (tripOn && wheel in 0..3) { tireSum[wheel] += psi; tireN[wheel]++ } }
     /** The running trip is kept in storage, so it is not lost when the app or the head unit restarts before the trip has ended. */
     private fun saveTrip(now: Long) {
         lastTripSave = now
@@ -54,6 +56,7 @@ object Monitor {
             .put("winMiles", winMiles).put("winGal", winGal).put("winT", winT).put("winMin", winMin)
             .put("peakF", peakF).put("warmS", warmSecs).put("warmFrom", nz(warmFromF)).put("warmDone", if (warmDone) 1 else 0)
             .put("voltSum", voltSum).put("voltN", voltN).put("loadedSum", loadedSum).put("loadedN", loadedN).put("alerts", tripAlerts)
+        o.put("tireSum", JSONArray(tireSum.toList())).put("tireN", JSONArray(tireN.toList()))
         prefs?.edit()?.putString("curTrip", o.toString())?.putFloat("fuelUsed", fuelUsed.toFloat())?.apply()
     }
     private fun restoreTrip() {
@@ -67,6 +70,8 @@ object Monitor {
             peakF = o.getDouble("peakF"); warmSecs = o.getLong("warmS"); warmFromF = o.getDouble("warmFrom").let { if (it < -900) Double.NaN else it }
             warmDone = o.getInt("warmDone") == 1; voltSum = o.getDouble("voltSum"); voltN = o.getInt("voltN")
             loadedSum = o.getDouble("loadedSum"); loadedN = o.getInt("loadedN"); tripAlerts = o.getInt("alerts")
+            val ts = o.optJSONArray("tireSum"); val tn = o.optJSONArray("tireN")
+            for (i in 0..3) { tireSum[i] = ts?.optDouble(i, 0.0) ?: 0.0; tireN[i] = tn?.optInt(i, 0) ?: 0 }
             tripStartAt = startAt; wasOn = true; tripOn = true
         } catch (e: Exception) { prefs?.edit()?.remove("curTrip")?.apply() }
     }
@@ -153,11 +158,16 @@ object Monitor {
             .put("cityMiles", cityMiles).put("cityGal", cityGal).put("hwyMiles", hwyMiles).put("hwyGal", hwyGal)
             .put("peakF", peakF).put("warmS", warmSecs).put("warmFrom", nz(warmFromF))
             .put("avgV", if (voltN > 0) voltSum / voltN else -999.0).put("net", nz(netLoaded())).put("alerts", tripAlerts)
+        val tp = tirePsi()
+        o.put("tp", JSONArray(tp.map { if (it.isNaN()) -1.0 else Math.round(it * 10) / 10.0 }))
         val arr = JSONArray(prefs?.getString("trips", "[]") ?: "[]"); arr.put(o)
         val keep = JSONArray(); for (i in maxOf(0, arr.length() - 50) until arr.length()) keep.put(arr.get(i))
         prefs?.edit()?.putString("trips", keep.toString())?.remove("curTrip")?.apply()
-        logger?.invoke("""{"t":${System.currentTimeMillis()},"ev":"trip_end","miles":$tripMiles,"gal":$tripGal}""")
+        logger?.invoke("""{"t":${System.currentTimeMillis()},"ev":"trip_end","miles":$tripMiles,"gal":$tripGal,"tire_psi":"${tirePsiText(tp)}"}""")
     }
+    /** Average pressure per wheel (FL, FR, RL, RR) over the running trip. */
+    @Synchronized fun tirePsi(): List<Double> = (0..3).map { if (tireN[it] > 0) tireSum[it] / tireN[it] else Double.NaN }
+    fun tirePsiText(v: List<Double>) = v.joinToString(" ") { if (it.isNaN() || it < 0) "--" else String.format(Locale.US, "%.0f", it) }
     fun trips(): List<JSONObject> { val a = JSONArray(prefs?.getString("trips", "[]") ?: "[]"); return (0 until a.length()).map { a.getJSONObject(it) } }
     fun monthTotals(): Triple<Double, Double, Double> {
         val cal = Calendar.getInstance(); val y = cal.get(Calendar.YEAR); val m = cal.get(Calendar.MONTH)
@@ -210,7 +220,13 @@ object Monitor {
         out += warmCheck(); out += trimCheck(); out += chargeCheck()
         val left = fuelLeft()
         out += Chk("Fuel", String.format(Locale.US, "About %.1f gal, %.0f miles (estimate)", left, rangeMiles()), if (left >= 8) "ok" else if (left >= 4) "watch" else "warn")
-        out += Chk("Tire pressures", "Sensors not connected", "info")
+        val tires = (0..3).map { Tpms.view(it) }
+        val detail = if (tires.all { it.state == TireState.WAITING }) "No readings yet" else
+            tires.mapIndexed { i, v -> Tpms.SHORT[i] + " " + (if (v.psi.isNaN()) "--" else String.format(Locale.US, "%.0f", v.psi)) }.joinToString(", ") + " psi" + (if (tires.any { it.state == TireState.OLD }) ", last heard" else "")
+        out += Chk("Tire pressures", detail, when {
+            tires.any { it.state == TireState.UNCONFIRMED || it.state == TireState.UNREADABLE } -> "watch"
+            tires.all { it.state == TireState.UPDATED } -> "ok"
+            else -> "info" })
         return out
     }
 
@@ -236,7 +252,7 @@ object Monitor {
             lastRun = now
             if (!wasOn) {
                 wasOn = true; tripOn = true; startAt = now; tripStartAt = now; warmDone = false; warmSecs = -1; warmFromF = coolantF; peakF = 0.0
-                tripMiles = 0.0; tripGal = 0.0; cityMiles = 0.0; cityGal = 0.0; hwyMiles = 0.0; hwyGal = 0.0
+                tripMiles = 0.0; tripGal = 0.0; tireSum.fill(0.0); tireN.fill(0); cityMiles = 0.0; cityGal = 0.0; hwyMiles = 0.0; hwyGal = 0.0
                 loadedSum = 0.0; loadedN = 0; voltSum = 0.0; voltN = 0; tripAlerts = 0; netWin.clear()
                 winMiles = 0.0; winGal = 0.0; winT = 0.0; winMin = 999.0
                 for (i in 0..3) { bucketSum[i] = 0.0; bucketN[i] = 0 }

@@ -152,6 +152,9 @@ class ObdService : Service() {
         btOn = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter.isEnabled
         Stat.paused = false; Stat.marks = 0
         Monitor.init(prefs); Monitor.logger = { logLine(it) }
+        Tpms.load(prefs.getString("tpms", null))
+        Tpms.logger = { logLine(it) }; Tpms.onSave = { prefs.edit().putString("tpms", it).apply() }; Tpms.onReading = { w, p -> Monitor.tireReading(w, p) }
+        TpmsRadio.logger = { logLine(it) }; TpmsRadio.start()
         registerReceiver(btEvents, IntentFilter().apply { addAction(BluetoothDevice.ACTION_ACL_CONNECTED); addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED); addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
             for (a in listOf("android.bluetooth.a2dp.profile.action.CONNECTION_STATE_CHANGED", "android.bluetooth.a2dp.profile.action.PLAYING_STATE_CHANGED", "android.bluetooth.headset.profile.action.CONNECTION_STATE_CHANGED", "android.bluetooth.headset.profile.action.AUDIO_STATE_CHANGED", "android.net.wifi.WIFI_STATE_CHANGED", "android.net.wifi.STATE_CHANGE", "android.media.AUDIO_BECOMING_NOISY")) addAction(a) })
         registerReceiver(cmdRx, IntentFilter().apply { addAction(ACT_MARK); addAction(ACT_PAUSE) })
@@ -395,6 +398,7 @@ class ObdService : Service() {
             Stat.rate = okTimes.size / 10.0
             val gpsFresh = Ext.gpsOn && now - Ext.gpsFixAt < 2500
             try { Monitor.tick(now, if (gpsFresh) Ext.gpsMph else Double.NaN, if (gpsFresh) Ext.gpsAcc else Double.NaN) } catch (e: Exception) { event("monitor error ${e.message}") }
+            try { tireReceiver(now) } catch (e: Exception) { event("tire receiver error ${e.javaClass.simpleName}") }
             if (n % 2 == 0) getSystemService(NotificationManager::class.java).notify(1, note(overlayText()))
             ui.post { syncOverlay() }
             if (n % 7200 == 120) Updater.checkAsync(this, prefs)
@@ -406,6 +410,18 @@ class ObdService : Service() {
             if (++n % 10 == 0) event("hb")      // heartbeat gaps in the log reveal a frozen or killed app
             synchronized(this) { try { log?.flush() } catch (e: Exception) {} }
         }
+    }
+
+    private var engineSeen = 0L
+    /** The tire receiver runs while the engine does and for 20 minutes after (and after a start), for airing down or up. */
+    private fun tireReceiver(now: Long) {
+        if (Monitor.rpm > 300) engineSeen = now
+        val recent = now - maxOf(engineSeen, Stat.startedAt) < 20 * 60000L
+        val on = prefs.getBoolean("tires", true) && (recent || Tpms.findStep >= 0)
+        TpmsRadio.setWanted(on, if (prefs.getBoolean("tires", true)) "Tire receiver resting, engine off" else "Tire receiver switched off")
+        // From the background Android only lets the driver be started if this app may show over other apps.
+        if (Settings.canDrawOverlays(this) && TpmsRadio.shouldLaunch(this, now, false))
+            ui.post { try { startActivity(TpmsRadio.driverIntent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (e: Exception) { TpmsRadio.note("The radio driver app is not installed") } }
     }
 
     private fun overlayText(): String {
@@ -446,6 +462,7 @@ class ObdService : Service() {
         try { sock?.close() } catch (e: Exception) {}
         prefs.edit().putBoolean("clean", true).apply()         // a normal stop
         Ext.stopGps()
+        TpmsRadio.stop(); TpmsRadio.logger = null; Tpms.logger = null
         event("service_stop"); try { log?.close() } catch (e: Exception) {}
         try { gatt?.close() } catch (e: Exception) {}
         overlay?.let { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it) }; overlay = null

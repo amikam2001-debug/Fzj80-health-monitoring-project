@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
@@ -48,6 +49,8 @@ private const val INK = 0xFFE9F1F3.toInt()
 private const val DIM = 0xFF9AB3BE.toInt()
 private const val AMBER = 0xFFF2B84B.toInt()
 private const val GREEN = 0xFF6FDCAE.toInt()
+private const val GREY = 0xFF6B8794.toInt()
+private const val AMBER_LINE = 0xFFA87A1C.toInt()
 private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
 private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
 
@@ -155,13 +158,15 @@ class MainActivity : Activity() {
         ww = minOf(ww, (resources.configuration.screenWidthDp * dm.density).toInt().coerceAtLeast(300))
         compact = ww < 960
         u = if (compact) ww / 640f else minOf(dm.widthPixels / 1280f, (dm.heightPixels - sb) / 768f)
-        tabKeys = if (compact) listOf("drive", "sensors", "alerts", "settings") else listOf("drive", "trends", "alerts", "trips", "sensors", "settings")
+        tabKeys = if (compact) listOf("drive", "tires", "sensors", "alerts", "settings") else listOf("drive", "trends", "alerts", "trips", "tires", "sensors", "settings")
+        if (Stat.state == "Stopped") Tpms.load(prefs.getString("tpms", null))
+        Tpms.onSave = { prefs.edit().putString("tpms", it).apply() }
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(BG) }
         root.addView(headerBar(), vl(px(if (compact) 60f else 68f)))
         content = FrameLayout(this)
         root.addView(content, vl(0, 0, 1f))
         root.addView(navBar(), vl(px(if (compact) 64f else 76f)))
-        views = tabKeys.map { when (it) { "drive" -> driveView(); "trends" -> trendsView(); "alerts" -> alertsView(); "trips" -> tripsView(); "sensors" -> sensorsView(); else -> settingsView() } }
+        views = tabKeys.map { when (it) { "drive" -> driveView(); "trends" -> trendsView(); "alerts" -> alertsView(); "trips" -> tripsView(); "tires" -> tiresView(); "sensors" -> sensorsView(); else -> settingsView() } }
         setContentView(root)
         show(tabKeys.indexOf(b?.getString("tabKey")).coerceAtLeast(0))
     }
@@ -182,7 +187,7 @@ class MainActivity : Activity() {
     private fun navBar(): View {
         val n = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setBackgroundColor(BG) }
         navItems = tabKeys.mapIndexed { i, k ->
-            tv(mapOf("drive" to "Drive", "trends" to "Trends", "alerts" to "Alerts", "trips" to "Trips", "sensors" to "Sensors", "settings" to "Settings")[k]!!, if (compact) 17f else 19f, DIM, true).apply { gravity = Gravity.CENTER; setOnClickListener { show(i) } }
+            tv(mapOf("drive" to "Drive", "trends" to "Trends", "alerts" to "Alerts", "trips" to "Trips", "tires" to "Tires", "sensors" to "Sensors", "settings" to "Settings")[k]!!, if (compact) 17f else 19f, DIM, true).apply { gravity = Gravity.CENTER; setOnClickListener { show(i) } }
         }
         navItems.forEach { n.addView(it, LinearLayout.LayoutParams(0, MATCH, 1f)) }
         return n
@@ -204,22 +209,22 @@ class MainActivity : Activity() {
         val g = px(20f)
         // coolant
         val c1 = card()
-        val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        top.addView(tv("Coolant temperature", 18f, DIM), LinearLayout.LayoutParams(0, WRAP, 1f)); dCoolChip = chip("--", "info"); top.addView(dCoolChip)
-        c1.addView(top)
+        c1.addView(tv("Coolant temperature", 18f, DIM)); dCoolChip = chip("--", "info")
+        c1.addView(dCoolChip, LinearLayout.LayoutParams(WRAP, WRAP).apply { setMargins(0, px(8f), 0, 0) })
         val nr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.BOTTOM }
         dCoolNum = tv("--", 88f, INK, true); nr.addView(dCoolNum); nr.addView(tv("°F", 24f, DIM).apply { setPadding(px(8f), 0, 0, px(8f)) })
         c1.addView(nr, vl(WRAP, px(14f)))
         zone = ZoneBar(this); c1.addView(zone, vl(px(46f), px(12f)))
         spark = Spark(this); c1.addView(spark, vl(0, px(10f), 1f))
         val cap = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        cap.addView(tv("10 min ago", 15f, DIM), LinearLayout.LayoutParams(0, WRAP, 1f)); cap.addView(tv("Shaded: 170 to 200 °F", 15f, DIM).apply { gravity = Gravity.CENTER }, LinearLayout.LayoutParams(0, WRAP, 1.4f)); cap.addView(tv("Now", 15f, DIM).apply { gravity = Gravity.END }, LinearLayout.LayoutParams(0, WRAP, 1f))
+        cap.addView(tv("10 min ago", 14f, DIM)); cap.addView(tv("170–200 °F shaded", 14f, DIM).apply { gravity = Gravity.CENTER }, LinearLayout.LayoutParams(0, WRAP, 1f)); cap.addView(tv("Now", 14f, DIM))
         c1.addView(cap, vl(WRAP, px(8f)))
-        row1.addView(c1, wl(5f))
+        row1.addView(c1, wl(290f))
+        val tp = tirePanel(); row1.addView(tp, wl(300f, g))
         // load and intake temperature
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         fun small(label: String, unit: String): Triple<TextView, TextView, LinearLayout> {
-            val c = card(); c.addView(tv(label, 18f, DIM))
+            val c = card(); c.setPadding(px(14f), px(14f), px(14f), px(14f)); c.addView(tv(label, 18f, DIM))
             val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.BOTTOM }
             val n = tv("--", 60f, INK, true); r.addView(n); r.addView(tv(unit, 24f, DIM).apply { setPadding(px(8f), 0, 0, px(6f)) })
             c.addView(r, vl(WRAP, px(10f))); val note = tv("", 17f, GREEN); c.addView(note, vl(WRAP, px(8f)))
@@ -228,7 +233,7 @@ class MainActivity : Activity() {
         val a = small("Engine load", "%"); dLoad = a.first; dLoadNote = a.second
         val b2 = small("Intake air temperature", "°F"); dIat = b2.first; dIatNote = b2.second
         col.addView(a.third, vl(0, 0, 1f)); col.addView(b2.third, vl(0, g, 1f))
-        row1.addView(col, wl(3f, g))
+        row1.addView(col, wl(190f, g))
         // fuel economy
         val c3 = card(); c3.addView(tv("Fuel economy", 18f, DIM))
         val mr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.BOTTOM }
@@ -246,7 +251,7 @@ class MainActivity : Activity() {
         bar.addView(dFuelFill, LinearLayout.LayoutParams(0, MATCH, 0.7f)); bar.addView(dFuelRest, LinearLayout.LayoutParams(0, MATCH, 0.3f))
         c3.addView(bar, vl(px(12f), px(10f)))
         dRange = tv("", 15f, DIM); c3.addView(dRange, vl(WRAP, px(8f)))
-        row1.addView(c3, wl(4f, g))
+        row1.addView(c3, wl(384f, g))
         // battery
         val c4 = card(); c4.addView(tv("Battery and charging", 18f, DIM))
         val br = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.BOTTOM }
@@ -274,7 +279,7 @@ class MainActivity : Activity() {
             val sv = ScrollView(this); val c = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(14f), px(6f), px(14f), px(14f)) }
             fun add(v: View, hh: Float) = c.addView(v, vl(px(hh), px(12f)))
             fun pair(l: View, r: View, hh: Float) { val rr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }; rr.addView(l, wl(1f)); rr.addView(r, wl(1f, px(12f))); c.addView(rr, vl(px(hh), px(12f))) }
-            add(c1, 320f); pair(a.third, b2.third, 170f); add(c3, 320f); pair(c4, c5, 190f); add(cExt, 110f); add(c6, 360f)
+            add(c1, 340f); add(tp, 340f); pair(a.third, b2.third, 170f); add(c3, 320f); pair(c4, c5, 190f); add(cExt, 110f); add(c6, 360f)
             sv.addView(c); return sv
         }
         return root
@@ -326,6 +331,181 @@ class MainActivity : Activity() {
                 p.color = INK; p.textSize = 18f * u; cv.drawText(String.format(Locale.US, "%+.1f %%", v), maxOf(x(0.0), x(v)) + 10f * u, cy + 6f * u, p)
             }
         }
+    }
+
+    /* ---------- Tires ---------- */
+    private class TireCard(val root: LinearLayout, val chip: TextView?, val psi: TextView, val temp: TextView, val line1: TextView?, val line2: TextView?)
+    private val driveTires = ArrayList<TireCard>(); private val tireCards = ArrayList<TireCard>()
+    private lateinit var tireNote: TextView; private lateinit var tireButton: Button
+    private var swapFirst = -2              // -2 not swapping, -1 waiting for the first wheel, else the first wheel
+    private var wasFinding = false
+
+    /** A line of figures with the font's empty space above and below trimmed off. */
+    private fun bigRow(size: Float, unit: String, unitSize: Float): Pair<LinearLayout, TextView> {
+        val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; isBaselineAligned = true }
+        val n = tv("--", size, INK, true); r.addView(n); r.addView(tv(unit, unitSize, DIM).apply { setPadding(px(4f), 0, 0, 0) })
+        return r to n
+    }
+    private fun trimmed(size: Float) = LinearLayout.LayoutParams(WRAP, WRAP).apply { setMargins(0, px(-size * 0.13f), 0, px(-size * 0.12f)) }
+
+    /** The four wheels on the Drive screen. */
+    private fun tirePanel(): View {
+        driveTires.clear()
+        val panel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; background = box(CARD, LINE, 16f); setPadding(px(8f), px(10f), px(8f), px(10f)) }
+        for (pair in listOf(Tpms.FL to Tpms.FR, Tpms.RL to Tpms.RR)) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (w in listOf(pair.first, pair.second)) {
+                val cell = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
+                cell.addView(tv(Tpms.NAMES[w], 14f, DIM))
+                val (pr, psi) = bigRow(75f, "psi", 13f); cell.addView(pr, trimmed(75f))
+                val (tr, temp) = bigRow(53f, "°C", 20f); cell.addView(tr, trimmed(53f))
+                row.addView(cell, wl(1f))
+                driveTires += TireCard(cell, null, psi, temp, null, null)
+            }
+            panel.addView(row, vl(0, 0, 1f))
+        }
+        panel.setOnClickListener { show(tabKeys.indexOf("tires")) }
+        return panel
+    }
+
+    private fun tireCard(w: Int, big: Float): TireCard {
+        val c = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; background = box(CARD, LINE, 16f); setPadding(px(if (compact) 14f else 22f), px(12f), px(if (compact) 14f else 22f), px(12f)) }
+        val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        top.addView(tv(Tpms.NAMES[w], if (compact) 17f else 22f, DIM), LinearLayout.LayoutParams(0, WRAP, 1f)); val ch = chip("Waiting", "info"); top.addView(ch); c.addView(top)
+        val (pr, psi) = bigRow(big, "psi", if (compact) 20f else 30f); c.addView(pr, trimmed(big))
+        c.addView(View(this), vl(0, 0, 1f))
+        val bottom = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.BOTTOM }
+        val temp = tv("", if (compact) 30f else 42f, INK, true); bottom.addView(temp)
+        val words = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.END }
+        val l1 = tv("", if (compact) 14f else 16f, INK, true); val l2 = tv("", if (compact) 14f else 18f, DIM)
+        words.addView(l1); words.addView(l2, LinearLayout.LayoutParams(WRAP, WRAP).apply { setMargins(0, px(4f), 0, 0) })
+        bottom.addView(words, LinearLayout.LayoutParams(0, WRAP, 1f).apply { setMargins(px(10f), 0, 0, 0) })
+        c.addView(bottom)
+        c.setOnClickListener { tapWheel(w) }
+        return TireCard(c, ch, psi, temp, l1, l2)
+    }
+
+    /** Truck seen from above, front at the top. */
+    inner class TruckView(c: Context) : View(c) {
+        private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        override fun onDraw(cv: Canvas) {
+            val k = minOf(width / 240f, height / 440f)
+            cv.save(); cv.translate((width - 240 * k) / 2, (height - 440 * k) / 2); cv.scale(k, k)
+            fun rr(x: Float, y: Float, w: Float, h: Float, r: Float, color: Int, line: Float = 0f) {
+                p.color = color; p.style = if (line > 0) Paint.Style.STROKE else Paint.Style.FILL; p.strokeWidth = line; cv.drawRoundRect(RectF(x, y, x + w, y + h), r, r, p)
+            }
+            for (x in listOf(14f, 192f)) for (y in listOf(70f, 286f)) rr(x, y, 34f, 92f, 10f, LINE)
+            rr(44f, 16f, 152f, 408f, 34f, CARD); rr(44f, 16f, 152f, 408f, 34f, DIM, 3f)
+            p.color = DIM; p.style = Paint.Style.STROKE; p.strokeWidth = 3f
+            cv.drawPath(Path().apply { moveTo(62f, 128f); quadTo(120f, 106f, 178f, 128f); lineTo(170f, 172f); quadTo(120f, 160f, 70f, 172f); close() }, p)
+            rr(66f, 190f, 108f, 164f, 12f, LINE, 3f)
+            p.color = DIM; cv.drawLine(70f, 392f, 170f, 392f, p)
+            p.style = Paint.Style.FILL; p.textSize = 18f; p.textAlign = Paint.Align.CENTER; cv.drawText("FRONT", 120f, 70f, p)
+            cv.restore()
+        }
+    }
+
+    private fun tiresView(): View {
+        tireCards.clear()
+        val big = if (compact) 96f else 177f
+        for (w in 0..3) tireCards += tireCard(w, big)
+        tireNote = tv("", if (compact) 15f else 17f, DIM).apply { gravity = Gravity.CENTER; setPadding(px(10f), px(10f), px(10f), px(10f)) }
+        tireButton = Button(this).apply { text = "Tire rotation"; textSize = 18f; setOnClickListener { rotationTapped() } }
+        val g = px(12f)
+        if (compact) {
+            val c = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(14f), px(6f), px(14f), px(14f)) }
+            for (row in listOf(Tpms.FL to Tpms.FR, Tpms.RL to Tpms.RR)) {
+                val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                r.addView(tireCards[row.first].root, wl(1f)); r.addView(tireCards[row.second].root, wl(1f, g)); c.addView(r, vl(px(250f), g))
+            }
+            c.addView(tireNote, vl(WRAP, g)); c.addView(tireButton, vl(WRAP, g))
+            return ScrollView(this).apply { addView(c) }
+        }
+        val root = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(px(28f), g, px(28f), g) }
+        fun column(front: Int, rear: Int) = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(tireCards[front].root, vl(0, 0, 1f)); addView(tireCards[rear].root, vl(0, g, 1f)) }
+        val mid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
+        mid.addView(TruckView(this), vl(0, 0, 1f)); mid.addView(tireNote, vl(WRAP, px(10f))); mid.addView(tireButton, vl(WRAP, px(10f)))
+        root.addView(column(Tpms.FL, Tpms.RL), wl(1f))
+        root.addView(mid, LinearLayout.LayoutParams(px(240f), MATCH).apply { setMargins(g, 0, g, 0) })
+        root.addView(column(Tpms.FR, Tpms.RR), wl(1f))
+        return root
+    }
+
+    private fun rotationTapped() {
+        if (Tpms.findStep >= 0 || swapFirst >= -1) { Tpms.cancelFind(); wasFinding = false; swapFirst = -2; refresh(); return }
+        AlertDialog.Builder(this).setTitle("After moving the wheels").setItems(arrayOf("Find wheels: let a little air out of each tire in turn", "Swap two wheels: tap them")) { _, i ->
+            if (i == 1) swapFirst = -1
+            else if (!Monitor.mph.isNaN() && Monitor.mph >= 1) toast("Park first")
+            else if (!TpmsRadio.receiving) toast("The tire receiver is not connected: ${TpmsRadio.state}")
+            else { Tpms.startFind(); wasFinding = true }
+            refresh()
+        }.setNegativeButton("Cancel", null).show()
+    }
+
+    private fun tapWheel(w: Int) {
+        if (swapFirst == -1) swapFirst = w
+        else if (swapFirst >= 0) {
+            val a = swapFirst
+            if (a != w) { Tpms.swap(a, w); toast("Swapped ${Tpms.NAMES[a].lowercase()} and ${Tpms.NAMES[w].lowercase()}. The CAREUD needs its own update.") }
+            swapFirst = -2
+        }
+        refresh()
+    }
+
+    private fun refreshTires() {
+        val now = System.currentTimeMillis()
+        val step = Tpms.findStep
+        if (wasFinding && step < 0) { wasFinding = false; toast("All four wheels found. The CAREUD needs its own update.") }
+        for (w in 0..3) {
+            val v = Tpms.view(w, now); val c = tireCards[w]
+            val problem = v.state == TireState.UNCONFIRMED || v.state == TireState.UNREADABLE
+            setChip(c.chip!!, v.state.name.lowercase().replaceFirstChar { it.uppercase() }, if (problem) "watch" else if (v.state == TireState.UPDATED) "ok" else "info")
+            c.root.background = box(CARD, if (problem || step == w || swapFirst == w) AMBER_LINE else LINE, 16f)
+            val noValue = v.psi.isNaN() || v.state == TireState.UNREADABLE
+            c.psi.text = if (noValue) "--" else fmt(v.psi, 1)
+            c.psi.setTextColor(if (noValue || v.state == TireState.OLD) GREY else INK)
+            val temp = if (v.state == TireState.UNREADABLE || v.state == TireState.WAITING || v.tempC == null) "" else "${v.tempC} °C"
+            c.temp.text = temp; c.temp.visibility = if (temp.isEmpty()) View.GONE else View.VISIBLE
+            val (a, b) = when (v.state) {
+                TireState.UPDATED -> "" to ago(v.at)
+                TireState.UNCONFIRMED -> v.why to "Check the CAREUD · ${ago(v.at)}"
+                TireState.UNREADABLE -> "Message could not be decoded" to "Check the CAREUD · ${ago(v.at)}"
+                TireState.OLD -> "" to "Last heard ${ago(v.at)}"
+                TireState.WAITING -> "No message yet" to "Sensors send about every 3 min when driving"
+            }
+            c.line1!!.text = a; c.line1.visibility = if (a.isEmpty()) View.GONE else View.VISIBLE; c.line2!!.text = b
+            (c.line1.parent as LinearLayout).gravity = if (temp.isEmpty()) Gravity.START else Gravity.END
+        }
+        val unknown = now - Tpms.unknownAt < Tpms.OLD_MS
+        val (note, warn) = when {
+            step >= 0 -> "Let about 2 psi out of the ${Tpms.NAMES[step].lowercase()} tire and wait here. Wheel ${step + 1} of 4." to true
+            swapFirst == -1 -> "Tap the first wheel" to true
+            swapFirst >= 0 -> "Now tap the wheel it changed places with" to true
+            unknown -> "Unreadable message, wheel unknown. Check the CAREUD." to true
+            else -> "CAREUD remains your low-pressure alarm" to false
+        }
+        tireNote.text = note; tireNote.setTextColor(if (warn) AMBER else DIM)
+        tireNote.background = if (warn) box(0xFF2D2610.toInt(), AMBER_LINE, 12f) else null
+        tireButton.text = if (step >= 0 || swapFirst >= -1) "Cancel" else "Tire rotation"
+    }
+
+    private fun refreshDriveTires() {
+        val now = System.currentTimeMillis()
+        driveTires.forEachIndexed { i, c ->
+            val w = i                                     // cells were added in the order FL, FR, RL, RR
+            val v = Tpms.view(w, now)
+            val noValue = v.psi.isNaN() || v.state == TireState.UNREADABLE
+            c.psi.text = if (noValue) "--" else fmt(v.psi)
+            val color = when { v.state == TireState.UNCONFIRMED || v.state == TireState.UNREADABLE -> AMBER; noValue || v.state == TireState.OLD -> GREY; else -> INK }
+            c.psi.setTextColor(color)
+            c.temp.text = if (noValue || v.tempC == null) "--" else "${v.tempC}"
+            c.temp.setTextColor(if (v.state == TireState.OLD || noValue) GREY else INK)
+        }
+    }
+
+    private fun startDriver() {
+        try { startActivityForResult(TpmsRadio.driverIntent(), 4712) }
+        catch (e: ActivityNotFoundException) { TpmsRadio.note("The radio driver app is not installed") }
     }
 
     private fun trackRow(c: Chk): View {
@@ -385,7 +565,7 @@ class MainActivity : Activity() {
 
     private fun tripRow(cols: List<String>, header: Boolean): View {
         val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, px(if (header) 6f else 11f), 0, px(if (header) 6f else 11f)) }
-        val wts = listOf(2.4f, 1.2f, 2.6f, 1.3f, 1.3f)
+        val wts = listOf(2.3f, 1.1f, 2.0f, 1.3f, 1.9f, 0.8f)
         cols.forEachIndexed { i, s -> r.addView(tv(s, if (header) 15f else 17f, if (header) DIM else INK, !header && i == 0), LinearLayout.LayoutParams(0, WRAP, wts[i])) }
         return r
     }
@@ -396,14 +576,15 @@ class MainActivity : Activity() {
         tripVerdict.text = if (bad == 0) "Ready" else "Caution"
         setChip(tripChip, if (bad == 0) "All clear" else if (bad == 1) "1 item to look at" else "$bad items to look at", if (bad == 0) "ok" else "watch")
         tripChecks.removeAllViews(); for (c in checks) tripChecks.addView(trackRow(c))
-        tripTable.removeAllViews(); tripTable.addView(tripRow(listOf("Date", "Distance", "City / highway mpg", "Peak coolant", "Alerts"), true))
+        tripTable.removeAllViews(); tripTable.addView(tripRow(listOf("Date", "Distance", "City / highway mpg", "Peak coolant", "Tire psi", "Alerts"), true))
         fun mp(mi: Double, ga: Double) = if (ga > 0.02) String.format(Locale.US, "%.1f", mi / ga) else "--"
         val df = SimpleDateFormat("MMM d, h:mm a", Locale.US)
-        if (Monitor.tripOn) tripTable.addView(tripRow(listOf("Now, in progress", fmt(Monitor.tripMiles, 1) + " mi", mp(Monitor.cityMiles, Monitor.cityGal) + " / " + mp(Monitor.hwyMiles, Monitor.hwyGal), fmt(Monitor.peakF) + " °F", "--"), false))
+        if (Monitor.tripOn) tripTable.addView(tripRow(listOf("Now, in progress", fmt(Monitor.tripMiles, 1) + " mi", mp(Monitor.cityMiles, Monitor.cityGal) + " / " + mp(Monitor.hwyMiles, Monitor.hwyGal), fmt(Monitor.peakF) + " °F", Monitor.tirePsiText(Monitor.tirePsi()), "--"), false))
         for (o in Monitor.trips().reversed().take(6)) {
             val a = o.getInt("alerts")
             tripTable.addView(tripRow(listOf(df.format(Date(o.getLong("start"))), String.format(Locale.US, "%.1f mi", o.getDouble("miles")),
-                mp(o.getDouble("cityMiles"), o.getDouble("cityGal")) + " / " + mp(o.getDouble("hwyMiles"), o.getDouble("hwyGal")), String.format(Locale.US, "%.0f °F", o.getDouble("peakF")), if (a == 0) "None" else "$a"), false))
+                mp(o.getDouble("cityMiles"), o.getDouble("cityGal")) + " / " + mp(o.getDouble("hwyMiles"), o.getDouble("hwyGal")), String.format(Locale.US, "%.0f °F", o.getDouble("peakF")),
+                o.optJSONArray("tp")?.let { t -> Monitor.tirePsiText((0..3).map { t.optDouble(it, -1.0) }) } ?: "--", if (a == 0) "None" else "$a"), false))
         }
         if (!Monitor.tripOn && Monitor.trips().isEmpty()) tripTable.addView(tv("No trips yet. A trip is saved when the engine stops.", 17f, DIM), vl(WRAP, px(12f)))
         val mt = Monitor.monthTotals(); tMonthMiles.text = fmt(mt.first, 0) + " mi"; tMonthMpg.text = fmt(mt.third, 1) + " mpg"; tMonthGal.text = fmt(mt.second, 1) + " gal"
@@ -476,6 +657,10 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(req: Int, res: Int, data: Intent?) {
         super.onActivityResult(req, res, data)
+        if (req == 4712 && res != RESULT_OK) {
+            val why = data?.extras?.let { e -> e.keySet().joinToString { "$it=${e.get(it)}" } } ?: ""
+            TpmsRadio.note("The radio driver did not start. $why".take(200))
+        }
         if (req != 4711 || res != RESULT_OK) return
         val uri = data?.data ?: return
         try {
@@ -512,6 +697,8 @@ class MainActivity : Activity() {
         btn("Fast mode on/off (next connect)") { val v = !prefs.getBoolean("fast", true); prefs.edit().putBoolean("fast", v).apply(); toast("Fast mode " + if (v) "on" else "off") }
         btn("Auto re-enable Bluetooth on/off") { val v = !prefs.getBoolean("autoBt", true); prefs.edit().putBoolean("autoBt", v).apply(); toast("Auto re-enable Bluetooth " + if (v) "on" else "off") }
         btn("I filled the tank (reset fuel estimate)") { AlertDialog.Builder(this).setTitle("Tank filled to the pump click?").setMessage("This resets the fuel estimate to a full 25 gallons.").setPositiveButton("Yes") { _, _ -> Monitor.filled() }.setNegativeButton("Cancel", null).show() }
+        btn("Tire receiver on/off") { val v = !prefs.getBoolean("tires", true); prefs.edit().putBoolean("tires", v).apply(); toast("Tire receiver " + if (v) "on" else "off") }
+        btn("Start the tire radio driver now") { startDriver() }
         btn("Save logs to Downloads") { exportLogs() }
         btn("Upload setup (repo and token)") { uploadSetup() }
         btn("Upload setup from a file (USB stick)") { try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 4711) } catch (e: Exception) { Toast.makeText(this, "No file picker on this unit", Toast.LENGTH_LONG).show() } }
@@ -522,7 +709,10 @@ class MainActivity : Activity() {
     }
 
     private var updatePrompted = false
-    private val tick = object : Runnable { override fun run() { refresh(); h.postDelayed(this, 500) } }
+    private val tick = object : Runnable { override fun run() {
+        refresh()
+        if (TpmsRadio.shouldLaunch(this@MainActivity, System.currentTimeMillis(), true)) startDriver()
+        h.postDelayed(this, 500) } }
 
     override fun onResume() {
         super.onResume(); h.post(tick)
@@ -554,7 +744,18 @@ class MainActivity : Activity() {
         hdrDot.background = box(if (good) 0xFF5FD0A0.toInt() else if (Stat.state == "Stopped") 0xFF6B8794.toInt() else AMBER, 0, 99f)
         hdrAdapter.text = if (compact) (if (good) "${fmt(Stat.rate, 1)}/s" else Stat.state.take(16)) else (if (good) "Adapter connected, ${fmt(Stat.rate, 1)} reads per second" else Stat.state) + "   " + SimpleDateFormat("h:mm a", Locale.US).format(Date())
         navItems[tabKeys.indexOf("alerts")].text = if (n > 0) "Alerts ($n)" else "Alerts"
+        if (tabKeys[tab] == "tires") {
+            val views = (0..3).map { Tpms.view(it) }
+            if (w == "") {
+                val check = System.currentTimeMillis() - Tpms.unknownAt < Tpms.OLD_MS || views.any { it.state == TireState.UNCONFIRMED || it.state == TireState.UNREADABLE }
+                val heard = views.count { it.state == TireState.UPDATED }
+                if (check) setChip(hdrChip, "Check tires on CAREUD", "watch") else setChip(hdrChip, if (heard == 4) "All 4 reporting" else "$heard of 4 reporting", if (heard == 4) "ok" else "info")
+            }
+            hdrDot.background = box(if (TpmsRadio.receiving) 0xFF5FD0A0.toInt() else AMBER, 0, 99f)
+            hdrAdapter.text = if (compact) (if (TpmsRadio.receiving) "Radio ok" else "No radio") else TpmsRadio.state
+        }
         when (tabKeys[tab]) {
+            "tires" -> refreshTires()
             "drive" -> refreshDrive()
             "trends" -> refreshTrends()
             "trips" -> refreshTrips()
@@ -565,6 +766,7 @@ class MainActivity : Activity() {
     }
 
     private fun refreshDrive() {
+        refreshDriveTires()
         val m = Monitor; val t = m.coolantF
         dCoolNum.text = fmt(t); zone.tF = t; zone.invalidate(); spark.invalidate()
         when { t.isNaN() -> setChip(dCoolChip, "Waiting", "info"); t < 160 -> setChip(dCoolChip, "Warming up", "info"); t < 205 -> setChip(dCoolChip, "Normal range", "ok")
@@ -655,7 +857,7 @@ class MainActivity : Activity() {
         val up = if (s.startedAt > 0 && s.state != "Stopped") (now - s.startedAt) / 1000 else 0
         val age = if (s.lastOkAt > 0) (now - s.lastOkAt) / 1000.0 else -1.0
         return buildString {
-            append("OBD Monitor v1.8   window: ${if (compact) "narrow (split screen)" else "full"}\nSensors: GPS ${Ext.gpsState}; weather ${Ext.weatherState}\nMarks: ${Stat.marks}   Polling paused: ${if (Stat.paused) "yes" else "no"}\nUpload: ${Uploader.status}\nUpdate: ${Updater.status}\nState: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")} (${prefs.getString("mode", "ble")})  ${s.adapter}\nProtocol: ${s.protocol}   PIDs: ${s.pids}   Auto BT: ${if (prefs.getBoolean("autoBt", true)) "on" else "off"}\n")
+            append("OBD Monitor v2.0   window: ${if (compact) "narrow (split screen)" else "full"}\nSensors: GPS ${Ext.gpsState}; weather ${Ext.weatherState}\nMarks: ${Stat.marks}   Polling paused: ${if (Stat.paused) "yes" else "no"}\nUpload: ${Uploader.status}\nUpdate: ${Updater.status}\nState: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")} (${prefs.getString("mode", "ble")})  ${s.adapter}\nTires: ${TpmsRadio.state}, ${TpmsRadio.messages} messages\nProtocol: ${s.protocol}   PIDs: ${s.pids}   Auto BT: ${if (prefs.getBoolean("autoBt", true)) "on" else "off"}\n")
             append("Service up: ${up / 60} min ${up % 60} s   unexpected restarts: ${s.restarts}\n")
             append("Reads per second: ${"%.1f".format(s.rate)}   avg reply: ${s.avgMs} ms\n")
             append("Requests: ${s.req}   failed: ${s.fail}\nLink drops: ${s.drops}   longest gap: ${"%.1f".format(s.maxGap / 1000.0)} s   last outage: ${"%.1f".format(s.lastOutage)} s\n")

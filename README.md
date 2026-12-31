@@ -39,6 +39,14 @@ Each build is signed with a fixed key (GitHub secrets KEYSTORE_B64 and KEYSTORE_
 - Values that cannot be real (O2 sensor stuck at 1.245 V, timing below -15 degrees, speed over 220 km/h) are logged as `reject` and not used.
 - "Upload logs now" shows the real result (uploaded, waiting for internet, or the error).
 
+## v2.0: tire pressure and temperature
+- Receives the CAREUD U912 sensors with an RTL-SDR dongle (tested on recordings from an RTL-SDR Blog V3). Needs the free "Rtl-sdr driver" app (marto.rtl_tcp_andro) on the head unit. The app talks to it on 127.0.0.1 only.
+- The message format was worked out from this truck's own sensors. The per-sensor numbers in `Tpms.kt` are for these four sensors; a replaced sensor needs a new recording. The CAREUD display remains the low-pressure alarm.
+- Shown per wheel: Updated, Unconfirmed (outside 6 to 48 psi, or a sudden change of more than 3 psi until the next message agrees), Unreadable, Old (over 10 minutes), Waiting.
+- After a tire rotation: Tires > Tire rotation > Find wheels, or swap two wheels. The CAREUD display is updated separately.
+- Trips keep the average pressure per wheel. Every message is logged with its raw bytes.
+- The receiver runs while the engine does and for 20 minutes after.
+
 ## v1.9: trips survive a restart
 - The running trip is saved every 5 s and when the engine stops. After an app or head unit restart it is picked up again, or added to the Trips list if the engine was last running more than 5 minutes ago.
 - A trip left open while the head unit sleeps is closed before a new one starts.
