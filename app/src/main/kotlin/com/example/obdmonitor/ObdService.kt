@@ -341,8 +341,9 @@ class ObdService : Service() {
 
     /** The transmission temperature test (see TransProbe). Runs in place of normal polling, parked only. */
     private fun probeTransmission(fast: Boolean) {
-        var answers = 0; var refused = 0; var other = 0; var silent = 0
-        var why = ""
+        var answers = 0; var refused = 0; var other = 0; var silent = 0; var done = 0; var lost = 0; var total = 256
+        var why = ""; var b4: Int? = null; var direct = "not tried"
+        var header = "686AF1"
         TransProbe.stop = false; TransProbe.running = true; TransProbe.status = "Starting"; Stat.state = "Transmission test"
         fun raw(r: String?) = clean(r).replace('"', ' ').replace('\\', ' ').take(200)
         // Normal readings between the test requests: keeps coolant warnings alive and stops the test if the truck moves.
@@ -354,47 +355,67 @@ class ObdService : Service() {
                 Monitor.update(pid, b, System.currentTimeMillis())
                 if (pid == "0D") moving = b[0] > 0
             }
+            send("ATH1", 2000); send("ATSH$header", 2000)
             if (Monitor.coolantF.isNaN()) event("probe check moving=$moving") else event("probe check moving=$moving coolant=${Monitor.coolantF.toInt()}F rpm=${Monitor.rpm.toInt()}")
             return !moving
         }
+        fun useHeader(h: String): Boolean {
+            header = h
+            val set = send("ATSH$h", 2000)
+            if (set != null && set.contains("OK")) return true
+            event("probe header $h -> ${raw(set)}"); why = "the adapter cannot address the computer"; return false
+        }
+        /** Asks numbers 00 to FF of one service. False if the test has to stop. */
+        fun scan(service: String): Boolean {
+            for (i in 0..255) {
+                if (!running || !linkUp) { why = "the adapter disconnected"; return false }
+                if (TransProbe.stop) { why = "stopped by you"; return false }
+                if (i % 32 == 31 && !parked()) { why = "the truck moved"; return false }
+                val pid = "%02X".format(i)
+                val r = send("$service$pid", 3000)
+                lost = if (r == null) lost + 1 else 0
+                if (lost >= 3) { why = "the adapter stopped answering"; return false }
+                when (TransProbe.kind(r, service, pid)) {
+                    TransProbe.Kind.ANSWER -> { answers++; event("probe answer h=$header req=$service$pid ${raw(r)}"); if (service == "01" && pid == "B4") b4 = TransProbe.firstByte(r, pid) }
+                    TransProbe.Kind.REFUSED -> { refused++; event("probe refused h=$header req=$service$pid ${raw(r)}") }
+                    TransProbe.Kind.OTHER -> { other++; if (other <= 40) event("probe other h=$header req=$service$pid ${raw(r)}") }
+                    TransProbe.Kind.NONE -> silent++
+                }
+                done++
+                TransProbe.status = "Running, ${done * 100 / total} %: $answers answers so far"
+            }
+            return true
+        }
         try {
-            event("probe start")
+            event("probe2 start")
             send("ATAT0", 2000); send("ATST32", 2000)
             if (!parked()) { why = "the truck is not standing still"; return }
-            send("ATH1", 2000)
-            val hello = send("0100", 6000); val headers = TransProbe.headers(TransProbe.sourceOf(hello))
-            event("probe hello ${raw(hello)} headers=${headers.joinToString(",")}")
-            var done = 0; val total = headers.size * 256; var lost = 0
-            for (h in headers) {
-                val set = send("ATSH$h", 2000)
-                if (set == null || !set.contains("OK")) { event("probe header $h -> ${raw(set)}"); why = "the adapter cannot address the computer"; return }
-                for (i in 0..255) {
-                    if (!running || !linkUp) { why = "the adapter disconnected"; return }
-                    if (TransProbe.stop) { why = "stopped by you"; return }
-                    if (i % 16 == 15) {
-                        if (!parked()) { why = "the truck moved"; return }
-                        send("ATH1", 2000); send("ATSH$h", 2000)
-                    }
-                    val pid = "%02X".format(i)
-                    val r = send("21$pid", 3000)
-                    lost = if (r == null) lost + 1 else 0
-                    if (lost >= 3) { why = "the adapter stopped answering"; return }
-                    when (TransProbe.kind(r, pid)) {
-                        TransProbe.Kind.ANSWER -> { answers++; event("probe answer h=$h pid=$pid ${raw(r)}") }
-                        TransProbe.Kind.REFUSED -> { refused++; event("probe refused h=$h pid=$pid ${raw(r)}") }
-                        TransProbe.Kind.OTHER -> { other++; if (other <= 40) event("probe other h=$h pid=$pid ${raw(r)}") }
-                        TransProbe.Kind.NONE -> silent++
-                    }
-                    done++
-                    TransProbe.status = "Running, ${done * 100 / total} %: $answers answers so far"
-                }
+            val hello = send("0100", 6000); val source = TransProbe.sourceOf(hello) ?: "10"
+            val normal = send("0105", 3000)
+            event("probe hello ${raw(hello)} coolant normal: ${raw(normal)}")
+            if (!scan("01")) return
+            // control: the same coolant question, addressed to the computer directly
+            if (!useHeader("6C${source}F1")) return
+            var r = send("0105", 3000)
+            event("probe control h=$header ${raw(r)}")
+            if (TransProbe.kind(r, "01", "05") == TransProbe.Kind.ANSWER) direct = "works"
+            else {
+                // the answer may come back addressed to everyone, which the adapter was filtering out
+                val set = send("ATRA6B", 2000)
+                r = send("0105", 3000)
+                event("probe control h=$header ra=6B (${raw(set)}) ${raw(r)}")
+                if (TransProbe.kind(r, "01", "05") == TransProbe.Kind.ANSWER) {
+                    direct = "works with another filter"; total += 256
+                    if (!scan("21")) return
+                } else direct = "does not work"
             }
         } finally {
-            if (linkUp) { send("ATSH686AF1", 2000); send("ATH0", 2000); send(if (fast) "ATAT2" else "ATAT1", 2000) }      // back to normal; a reconnect resets it anyway
-            val result = "$answers answers, $refused refused"
-            event("probe end $result other=$other silent=$silent ${if (why.isEmpty()) "complete" else why}")
+            if (linkUp) { send("ATAR", 2000); send("ATSH686AF1", 2000); send("ATH0", 2000); send(if (fast) "ATAT2" else "ATAT1", 2000) }      // back to normal; a reconnect resets it anyway
+            val temp = b4?.let { "${TransProbe.fahrenheit(it)} F" }
+            event("probe end $answers answers, $refused refused other=$other silent=$silent direct=$direct b4=${b4 ?: "none"} ${if (why.isEmpty()) "complete" else why}")
             val at = SimpleDateFormat("h:mm a", Locale.US).format(Date())
-            TransProbe.status = if (why.isEmpty()) "Done at $at: $result. The log uploads by itself." else "Not finished at $at: $why. $result."
+            val found = if (temp == null) "no answer to 01 B4" else "01 B4 answered, $temp if it is a temperature (coolant ${if (Monitor.coolantF.isNaN()) "--" else Monitor.coolantF.toInt().toString()} F)"
+            TransProbe.status = if (why.isEmpty()) "Done at $at: $found. The log uploads by itself." else "Not finished at $at: $why. So far: $found."
             TransProbe.running = false
         }
     }

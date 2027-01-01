@@ -39,6 +39,10 @@ Each build is signed with a fixed key (GitHub secrets KEYSTORE_B64 and KEYSTORE_
 - Values that cannot be real (O2 sensor stuck at 1.245 V, timing below -15 degrees, speed over 220 km/h) are logged as `reject` and not used.
 - "Upload logs now" shows the real result (uploaded, waiting for internet, or the error).
 
+## v2.4: second transmission temperature test
+- The first test (service 21, 768 requests) got no answer to any of them on December 31 / January 1. It had no control question.
+- This one asks all of service 01, including B4 (used for this temperature on newer Toyotas), then checks that a direct question reaches the computer. About 2 minutes, at most 4; the switch on is enough.
+
 ## v2.3: transmission temperature test
 - Sensors tab > "Transmission temperature test". Parked, engine running, about 5 minutes. Run it once with a cold transmission and once after a drive; comparing the two shows whether the truck's computer shares the fluid temperature.
 - It asks Toyota's extra readings (service 21, numbers 00 to FF) and logs the answers. It only reads. It stops if the truck moves.
