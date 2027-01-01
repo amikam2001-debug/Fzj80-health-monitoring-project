@@ -39,6 +39,10 @@ Each build is signed with a fixed key (GitHub secrets KEYSTORE_B64 and KEYSTORE_
 - Values that cannot be real (O2 sensor stuck at 1.245 V, timing below -15 degrees, speed over 220 km/h) are logged as `reject` and not used.
 - "Upload logs now" shows the real result (uploaded, waiting for internet, or the error).
 
+## v2.2: rear wheels, switch on
+- Rear left and rear right are told apart by which sensor's numbers make both pressure methods agree. In v2.1 some rear right messages were shown on rear left.
+- The tire receiver runs whenever the head unit is on (ignition switch in accessory or on), engine running or not. The 20-minute limit after the engine stops is gone.
+
 ## v2.1: lighter tire receiver
 - Lower processor load: the build is no longer "debuggable", and the decoder does about 40% less work for the same messages (measured by replaying recordings on a PC; not yet on the head unit).
 - Pressure is worked out two ways. When they differ (below 41.5 psi), the one nearer the last reading is taken; with nothing to compare, the card says Unconfirmed until the next message.
@@ -51,7 +55,7 @@ Each build is signed with a fixed key (GitHub secrets KEYSTORE_B64 and KEYSTORE_
 - Shown per wheel: Updated, Unconfirmed (outside 6 to 48 psi, or a sudden change of more than 3 psi until the next message agrees), Unreadable, Old (over 10 minutes), Waiting.
 - After a tire rotation: Tires > Tire rotation > Find wheels, or swap two wheels. The CAREUD display is updated separately.
 - Trips keep the average pressure per wheel. Every message is logged with its raw bytes.
-- The receiver runs while the engine does and for 20 minutes after.
+- The receiver ran while the engine did and for 20 minutes after (changed in v2.2).
 
 ## v1.9: trips survive a restart
 - The running trip is saved every 5 s and when the engine stops. After an app or head unit restart it is picked up again, or added to the Trips list if the engine was last running more than 5 minutes ago.

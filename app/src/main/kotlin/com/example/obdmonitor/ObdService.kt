@@ -413,12 +413,15 @@ class ObdService : Service() {
     }
 
     private var engineSeen = 0L
-    /** The tire receiver runs while the engine does and for 20 minutes after (and after a start), for airing down or up. */
+    /**
+     * The tire receiver runs whenever the ignition switch is on, engine running or not. The head unit is on only
+     * then, so its screen being on is the sign; a running engine also counts, in case the screen is turned off.
+     */
     private fun tireReceiver(now: Long) {
         if (Monitor.rpm > 300) engineSeen = now
-        val recent = now - maxOf(engineSeen, Stat.startedAt) < 20 * 60000L
-        val on = prefs.getBoolean("tires", true) && (recent || Tpms.findStep >= 0)
-        TpmsRadio.setWanted(on, if (prefs.getBoolean("tires", true)) "Tire receiver resting, engine off" else "Tire receiver switched off")
+        val switchOn = (getSystemService(POWER_SERVICE) as PowerManager).isInteractive || now - engineSeen < 60000L
+        val on = prefs.getBoolean("tires", true) && (switchOn || Tpms.findStep >= 0)
+        TpmsRadio.setWanted(on, if (prefs.getBoolean("tires", true)) "Tire receiver resting, switch off" else "Tire receiver switched off")
         // From the background Android only lets the driver be started if this app may show over other apps.
         if (Settings.canDrawOverlays(this) && TpmsRadio.shouldLaunch(this, now, false))
             ui.post { try { startActivity(TpmsRadio.driverIntent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (e: Exception) { TpmsRadio.note("The radio driver app is not installed") } }

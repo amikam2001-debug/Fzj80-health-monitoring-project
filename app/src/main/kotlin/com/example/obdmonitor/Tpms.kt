@@ -75,7 +75,16 @@ object Tpms {
         val even = b[6] and 1 == 0
         if (freqHz > 433_920_000) return if (even) FR else -1
         if (even) return if (m in 1..4) FL else -1
-        return if (m == 6) RR else if (m in 2..5) RL else -1
+        // The two rear sensors share a channel. The two ways of working out pressure agree only with the
+        // right sensor's numbers, so that tells them apart. If it does not, the value m has to.
+        val left = fits(b, RL); val right = fits(b, RR)
+        if (left != right) return if (left) RL else RR
+        return if (m in 5..6) RR else if (m in 2..4) RL else -1
+    }
+
+    private fun fits(b: IntArray, sensor: Int): Boolean {
+        val p = psi(b, sensor)
+        return p >= 0 && p <= 70 && abs(p - psiSecond(b, sensor)) < 0.1
     }
 
     fun psi(b: IntArray, sensor: Int): Double {
