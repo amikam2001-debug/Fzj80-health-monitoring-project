@@ -39,6 +39,10 @@ Each build is signed with a fixed key (GitHub secrets KEYSTORE_B64 and KEYSTORE_
 - Values that cannot be real (O2 sensor stuck at 1.245 V, timing below -15 degrees, speed over 220 km/h) are logged as `reject` and not used.
 - "Upload logs now" shows the real result (uploaded, waiting for internet, or the error).
 
+## v2.3: transmission temperature test
+- Sensors tab > "Transmission temperature test". Parked, engine running, about 5 minutes. Run it once with a cold transmission and once after a drive; comparing the two shows whether the truck's computer shares the fluid temperature.
+- It asks Toyota's extra readings (service 21, numbers 00 to FF) and logs the answers. It only reads. It stops if the truck moves.
+
 ## v2.2: rear wheels, switch on
 - Rear left and rear right are told apart by which sensor's numbers make both pressure methods agree. In v2.1 some rear right messages were shown on rear left.
 - The tire receiver runs whenever the head unit is on (ignition switch in accessory or on), engine running or not. The 20-minute limit after the engine stops is gone.

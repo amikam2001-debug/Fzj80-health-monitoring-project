@@ -622,10 +622,21 @@ class MainActivity : Activity() {
         dSens = tv("", if (compact) 16f else 19f, INK).apply { typeface = Typeface.MONOSPACE }; c.addView(dSens, vl(WRAP, px(10f)))
         col.addView(c, vl(WRAP))
         fun btn(t: String, f: () -> Unit) { col.addView(Button(this).apply { text = t; setOnClickListener { f() } }) }
+        btn("Transmission temperature test (start / stop)") { transmissionTest() }
         btn("Allow location (unit GPS)") { askLocation(true) }
         btn("Update weather now") { Ext.weatherAsync(this); toast("Asking the internet... see this page") }
         btn("Reset tire factor to 1.05") { AlertDialog.Builder(this).setTitle("Reset the tire factor?").setMessage("It goes back to 1.05 and the GPS samples collected so far are cleared.").setPositiveButton("Yes") { _, _ -> Monitor.resetTire() }.setNegativeButton("Cancel", null).show() }
         sv.addView(col); return sv
+    }
+
+    private fun transmissionTest() {
+        if (TransProbe.running) { TransProbe.stop = true; toast("Stopping the test"); return }
+        if (Stat.state != "Monitoring") { toast("Connect first: the adapter must be reading the truck"); return }
+        if (Stat.paused) { toast("Resume polling first"); return }
+        if (Monitor.mph.isNaN() || Monitor.mph > 0.0) { toast("Park the truck first"); return }
+        AlertDialog.Builder(this).setTitle("Test transmission temperature?")
+            .setMessage("Stay parked, engine running, about 5 minutes. The app only reads from the truck. Other readings pause during the test.")
+            .setPositiveButton("Start") { _, _ -> TransProbe.status = "Starting"; TransProbe.wanted = true }.setNegativeButton("Cancel", null).show()
     }
 
     private fun sensText(): String {
@@ -633,6 +644,7 @@ class MainActivity : Activity() {
         fun d(x: Double, dec: Int = 0, unit: String = "") = if (x.isNaN()) "--" else String.format(Locale.US, "%.${dec}f", x) + unit
         fun age(t: Long) = if (t == 0L) "never" else "${(now - t) / 1000} s ago"
         return buildString {
+            append("TRANSMISSION TEMPERATURE TEST\n  ${TransProbe.status}\n\n")
             append("UNIT GPS\n  ${e.gpsState}\n  altitude ${d(e.altFt, 0, " ft")}   grade ${d(e.gradePct, 1, " %")}\n  GPS speed ${d(e.gpsMph, 0, " mph")}   last fix ${age(e.gpsFixAt)}\n\n")
             append("WEATHER (internet)\n  outside ${d(e.outF, 0, " F")}   pressure ${d(e.pressHpa, 0, " hPa")}\n  ${e.weatherState}   updated ${age(e.weatherAt)}\n\n")
             append("TIRE SPEED FACTOR\n  ${String.format(Locale.US, "%.3f", Tire.factor)}${if (Tire.flagged()) "   (more than 2 % from 1.05)" else ""}\n  speed: truck ${d(Monitor.rawMph, 0, " mph")}, corrected ${d(Monitor.mph, 0, " mph")}\n")
@@ -857,7 +869,7 @@ class MainActivity : Activity() {
         val up = if (s.startedAt > 0 && s.state != "Stopped") (now - s.startedAt) / 1000 else 0
         val age = if (s.lastOkAt > 0) (now - s.lastOkAt) / 1000.0 else -1.0
         return buildString {
-            append("OBD Monitor v2.2   window: ${if (compact) "narrow (split screen)" else "full"}\nSensors: GPS ${Ext.gpsState}; weather ${Ext.weatherState}\nMarks: ${Stat.marks}   Polling paused: ${if (Stat.paused) "yes" else "no"}\nUpload: ${Uploader.status}\nUpdate: ${Updater.status}\nState: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")} (${prefs.getString("mode", "ble")})  ${s.adapter}\nTires: ${TpmsRadio.state}, ${TpmsRadio.messages} messages${if (TpmsRadio.health.isEmpty()) "" else "\n" + TpmsRadio.health}\nProtocol: ${s.protocol}   PIDs: ${s.pids}   Auto BT: ${if (prefs.getBoolean("autoBt", true)) "on" else "off"}\n")
+            append("OBD Monitor v2.3   window: ${if (compact) "narrow (split screen)" else "full"}\nSensors: GPS ${Ext.gpsState}; weather ${Ext.weatherState}\nMarks: ${Stat.marks}   Polling paused: ${if (Stat.paused) "yes" else "no"}\nUpload: ${Uploader.status}\nUpdate: ${Updater.status}\nState: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")} (${prefs.getString("mode", "ble")})  ${s.adapter}\nTires: ${TpmsRadio.state}, ${TpmsRadio.messages} messages${if (TpmsRadio.health.isEmpty()) "" else "\n" + TpmsRadio.health}\nProtocol: ${s.protocol}   PIDs: ${s.pids}   Auto BT: ${if (prefs.getBoolean("autoBt", true)) "on" else "off"}\n")
             append("Service up: ${up / 60} min ${up % 60} s   unexpected restarts: ${s.restarts}\n")
             append("Reads per second: ${"%.1f".format(s.rate)}   avg reply: ${s.avgMs} ms\n")
             append("Requests: ${s.req}   failed: ${s.fail}\nLink drops: ${s.drops}   longest gap: ${"%.1f".format(s.maxGap / 1000.0)} s   last outage: ${"%.1f".format(s.lastOutage)} s\n")

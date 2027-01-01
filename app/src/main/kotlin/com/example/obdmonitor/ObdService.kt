@@ -261,6 +261,7 @@ class ObdService : Service() {
 
     private fun connectOnce(addr: String) {
         Stat.state = "Connecting"; ready = CountDownLatch(1); linkUp = false; tx = null; sockOut = null
+        TransProbe.wanted = false      // a test asked for before a drop is not started by surprise later
         val ad = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
         val dev = ad.getRemoteDevice(addr)
         if (prefs.getString("mode", "ble") == "classic") openClassic(ad, dev) else {
@@ -338,6 +339,66 @@ class ObdService : Service() {
         if (st != null && pe != null) { event("codes stored=$st pending=$pe"); Monitor.setCodes(st, pe) }
     }
 
+    /** The transmission temperature test (see TransProbe). Runs in place of normal polling, parked only. */
+    private fun probeTransmission(fast: Boolean) {
+        var answers = 0; var refused = 0; var other = 0; var silent = 0
+        var why = ""
+        TransProbe.stop = false; TransProbe.running = true; TransProbe.status = "Starting"; Stat.state = "Transmission test"
+        fun raw(r: String?) = clean(r).replace('"', ' ').replace('\\', ' ').take(200)
+        // Normal readings between the test requests: keeps coolant warnings alive and stops the test if the truck moves.
+        fun parked(): Boolean {
+            send("ATSH686AF1", 2000); send("ATH0", 2000)
+            var moving = true
+            for (pid in listOf("0D", "0C", "05")) {
+                val b = bytes(send("01$pid", 3000), pid) ?: continue
+                Monitor.update(pid, b, System.currentTimeMillis())
+                if (pid == "0D") moving = b[0] > 0
+            }
+            if (Monitor.coolantF.isNaN()) event("probe check moving=$moving") else event("probe check moving=$moving coolant=${Monitor.coolantF.toInt()}F rpm=${Monitor.rpm.toInt()}")
+            return !moving
+        }
+        try {
+            event("probe start")
+            send("ATAT0", 2000); send("ATST32", 2000)
+            if (!parked()) { why = "the truck is not standing still"; return }
+            send("ATH1", 2000)
+            val hello = send("0100", 6000); val headers = TransProbe.headers(TransProbe.sourceOf(hello))
+            event("probe hello ${raw(hello)} headers=${headers.joinToString(",")}")
+            var done = 0; val total = headers.size * 256; var lost = 0
+            for (h in headers) {
+                val set = send("ATSH$h", 2000)
+                if (set == null || !set.contains("OK")) { event("probe header $h -> ${raw(set)}"); why = "the adapter cannot address the computer"; return }
+                for (i in 0..255) {
+                    if (!running || !linkUp) { why = "the adapter disconnected"; return }
+                    if (TransProbe.stop) { why = "stopped by you"; return }
+                    if (i % 16 == 15) {
+                        if (!parked()) { why = "the truck moved"; return }
+                        send("ATH1", 2000); send("ATSH$h", 2000)
+                    }
+                    val pid = "%02X".format(i)
+                    val r = send("21$pid", 3000)
+                    lost = if (r == null) lost + 1 else 0
+                    if (lost >= 3) { why = "the adapter stopped answering"; return }
+                    when (TransProbe.kind(r, pid)) {
+                        TransProbe.Kind.ANSWER -> { answers++; event("probe answer h=$h pid=$pid ${raw(r)}") }
+                        TransProbe.Kind.REFUSED -> { refused++; event("probe refused h=$h pid=$pid ${raw(r)}") }
+                        TransProbe.Kind.OTHER -> { other++; if (other <= 40) event("probe other h=$h pid=$pid ${raw(r)}") }
+                        TransProbe.Kind.NONE -> silent++
+                    }
+                    done++
+                    TransProbe.status = "Running, ${done * 100 / total} %: $answers answers so far"
+                }
+            }
+        } finally {
+            if (linkUp) { send("ATSH686AF1", 2000); send("ATH0", 2000); send(if (fast) "ATAT2" else "ATAT1", 2000) }      // back to normal; a reconnect resets it anyway
+            val result = "$answers answers, $refused refused"
+            event("probe end $result other=$other silent=$silent ${if (why.isEmpty()) "complete" else why}")
+            val at = SimpleDateFormat("h:mm a", Locale.US).format(Date())
+            TransProbe.status = if (why.isEmpty()) "Done at $at: $result. The log uploads by itself." else "Not finished at $at: $why. $result."
+            TransProbe.running = false
+        }
+    }
+
     private fun scanPids(): Set<String> {
         val out = mutableSetOf<String>(); var base = 0
         while (base <= 0xC0) {
@@ -368,6 +429,10 @@ class ObdService : Service() {
         Stat.state = "Monitoring"
         while (running && linkUp && fails < 5 && System.currentTimeMillis() - lastOk < 10000) {
             if (Stat.paused) { lastOk = System.currentTimeMillis(); Stat.state = "Paused (test)"; Thread.sleep(200); continue }
+            if (TransProbe.wanted) {
+                TransProbe.wanted = false; probeTransmission(fast)
+                lastOk = System.currentTimeMillis(); Stat.state = "Monitoring"; continue
+            }
             if (Stat.state != "Monitoring") Stat.state = "Monitoring"
             val now = System.currentTimeMillis()
             if (now >= nextV) { val v = clean(send("ATRV", 2000)); Stat.values["Battery"] = v; Monitor.voltage(v); event("volt $v"); nextV = now + 30000; continue }
