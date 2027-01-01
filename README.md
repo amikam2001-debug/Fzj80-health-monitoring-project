@@ -39,6 +39,9 @@ Each build is signed with a fixed key (GitHub secrets KEYSTORE_B64 and KEYSTORE_
 - Values that cannot be real (O2 sensor stuck at 1.245 V, timing below -15 degrees, speed over 220 km/h) are logged as `reject` and not used.
 - "Upload logs now" shows the real result (uploaded, waiting for internet, or the error).
 
+## v2.5: recording the hidden readings
+- The v2.4 test found 23 service 01 readings beyond the standard list (C3 to FA). Sensors tab: "Guided switch test" (brake, accelerator, shifter, engine start, A/C; about 3 minutes, parked) and "Record hidden readings" for a drive. Normal monitoring continues.
+
 ## v2.4: second transmission temperature test
 - The first test (service 21, 768 requests) got no answer to any of them on December 31 / January 1. It had no control question.
 - This one asks all of service 01, including B4 (used for this temperature on newer Toyotas), then checks that a direct question reaches the computer. About 2 minutes, at most 4; the switch on is enough.

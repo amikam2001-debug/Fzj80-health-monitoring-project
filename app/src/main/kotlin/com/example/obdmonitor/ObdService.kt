@@ -339,6 +339,37 @@ class ObdService : Service() {
         if (st != null && pe != null) { event("codes stored=$st pending=$pe"); Monitor.setCodes(st, pe) }
     }
 
+    private var recWas = false
+    private var recStep = -2
+    private var recNext = 0
+    private val recValues = arrayOfNulls<String>(Recorder.PIDS.size)
+    /** Notes in the log when a recording starts, moves to the next step and ends. */
+    private fun recordState(now: Long) {
+        if (Recorder.on && !recWas) { recWas = true; recStep = -2; recNext = 0; recValues.fill(null); event("rec_start guided=${Recorder.guided}") }
+        if (Recorder.on) {
+            val step = if (Recorder.guided) Recorder.stepAt(now - Recorder.startedAt) else -1
+            if (Recorder.guided && step != recStep) { recStep = step; if (step >= 0) event("rec_step $step ${Recorder.STEPS[step]}") }
+            if ((Recorder.guided && step < 0) || now - Recorder.startedAt > Recorder.MAX_MS) Recorder.on = false
+        }
+        if (!Recorder.on && recWas) {
+            recWas = false; event("rec_end rounds=${Recorder.rounds}")
+            Recorder.status = "Stopped at ${SimpleDateFormat("h:mm a", Locale.US).format(Date())} after ${Recorder.rounds} rounds. The log uploads by itself."
+        }
+    }
+    /** One extra reading; after the last one, the whole set goes into the log as one line. */
+    private fun recordOne(fast: Boolean) {
+        val pid = Recorder.PIDS[recNext]
+        val b = bytes(send("01" + pid + if (fast) "1" else "", 1500), pid)
+        recValues[recNext] = b?.joinToString("") { "%02X".format(it) } ?: "-"
+        recNext = (recNext + 1) % Recorder.PIDS.size
+        if (recNext != 0) return
+        Recorder.rounds++
+        fun n(x: Double) = if (x.isNaN()) "-1" else "${x.toInt()}"
+        val all = Recorder.PIDS.indices.joinToString(" ") { "${Recorder.PIDS[it]}=${recValues[it]}" }
+        logLine("""{"t":${System.currentTimeMillis()},"ev":"rec","step":${if (Recorder.guided) recStep else -1},"coolF":${n(Monitor.coolantF)},"rpm":${n(Monitor.rpm)},"mph":${n(Monitor.mph)},"load":${n(Monitor.load)},"v":"$all"}""")
+        if (!Recorder.guided) Recorder.status = "Recording: ${Recorder.rounds} rounds"
+    }
+
     /** The transmission temperature test (see TransProbe). Runs in place of normal polling, parked only. */
     private fun probeTransmission(fast: Boolean) {
         var answers = 0; var refused = 0; var other = 0; var silent = 0; var done = 0; var lost = 0; var total = 256
@@ -458,8 +489,9 @@ class ObdService : Service() {
             val now = System.currentTimeMillis()
             if (now >= nextV) { val v = clean(send("ATRV", 2000)); Stat.values["Battery"] = v; Monitor.voltage(v); event("volt $v"); nextV = now + 30000; continue }
             if (now >= nextCodes) { readCodes(); nextCodes = now + 60000; continue }
+            recordState(now)
             val t = tasks.minByOrNull { it.next } ?: break
-            if (t.next > now) { Thread.sleep(minOf(t.next - now, 50L)); continue }
+            if (t.next > now) { if (Recorder.on) recordOne(fast) else Thread.sleep(minOf(t.next - now, 50L)); continue }
             t.next = now + t.every
             val raw = send("01" + t.pid + if (fast) "1" else "", 3000); val b = bytes(raw, t.pid); Stat.req++
             val d = dec[t.pid]!!
