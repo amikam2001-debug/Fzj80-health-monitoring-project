@@ -39,6 +39,12 @@ Each build is signed with a fixed key (GitHub secrets KEYSTORE_B64 and KEYSTORE_
 - Values that cannot be real (O2 sensor stuck at 1.245 V, timing below -15 degrees, speed over 220 km/h) are logged as `reject` and not used.
 - "Upload logs now" shows the real result (uploaded, waiting for internet, or the error).
 
+## v2.1: lighter tire receiver
+- Lower processor load: the build is no longer "debuggable", and the decoder does about 40% less work for the same messages (measured by replaying recordings on a PC; not yet on the head unit).
+- Pressure is worked out two ways. When they differ (below 41.5 psi), the one nearer the last reading is taken; with nothing to compare, the card says Unconfirmed until the next message.
+- A message that gives an impossible value no longer marks a wheel, because the wheel may be wrong too.
+- Every minute the log gets a `tpms_health` line (share of radio data received, seconds behind live, decoder load), and every message its strength. Settings diagnostics show the same.
+
 ## v2.0: tire pressure and temperature
 - Receives the CAREUD U912 sensors with an RTL-SDR dongle (tested on recordings from an RTL-SDR Blog V3). Needs the free "Rtl-sdr driver" app (marto.rtl_tcp_andro) on the head unit. The app talks to it on 127.0.0.1 only.
 - The message format was worked out from this truck's own sensors. The per-sensor numbers in `Tpms.kt` are for these four sensors; a replaced sensor needs a new recording. The CAREUD display remains the low-pressure alarm.

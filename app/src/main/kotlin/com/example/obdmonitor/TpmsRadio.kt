@@ -4,10 +4,12 @@ import android.content.Context
 import android.content.Intent
 import android.hardware.usb.UsbManager
 import android.net.Uri
+import android.os.SystemClock
 import java.io.DataInputStream
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.Locale
 
 /**
  * Gets raw radio samples for the tire decoder from the free "Rtl-sdr driver" app, which runs the USB dongle and
@@ -19,6 +21,8 @@ object TpmsRadio {
     @Volatile var receiving = false; private set
     @Volatile var state = "Tire receiver not started"; private set
     @Volatile var messages = 0; private set
+    /** How the radio kept up during the last minute, for the diagnostics screen. */
+    @Volatile var health = ""; private set
     var logger: ((String) -> Unit)? = null
     @Volatile private var want = false
     @Volatile private var running = false
@@ -64,6 +68,30 @@ object TpmsRadio {
         if (on) { failures = 0; launches = 0; state = "Looking for the tire receiver" } else { close(); note(whyOff) }
     }
 
+    /**
+     * Compares the radio data that arrived with the time that passed. "got" is the share of it that arrived,
+     * "behind_s" how far the app has slipped behind live radio, and "busy" the share of time spent decoding.
+     */
+    private class Meter {
+        private val start = SystemClock.elapsedRealtimeNanos()
+        private var bytes = 0L; private var at = start; private var atBytes = 0L
+        private var busy = 0L; private var heard = 0; private var least = Double.MAX_VALUE
+        fun add(n: Int, spent: Long, candidates: Int) {
+            bytes += n; busy += spent
+            val now = SystemClock.elapsedRealtimeNanos()
+            val behind = (now - start) / 1e9 - bytes / (2.0 * TpmsDecoder.RATE)
+            if (behind < least) least = behind
+            val secs = (now - at) / 1e9
+            if (secs < 60) return
+            val got = Math.round(100 * (bytes - atBytes) / (2.0 * TpmsDecoder.RATE) / secs)
+            val load = Math.round(100 * busy / 1e9 / secs)
+            val late = String.format(Locale.US, "%.1f", behind - least)
+            health = "last minute: $got% of radio data, $late s behind, decoder $load% busy"
+            logger?.invoke("""{"t":${System.currentTimeMillis()},"ev":"tpms_health","got":$got,"behind_s":$late,"busy":$load,"heard":${candidates - heard},"messages":$messages}""")
+            at = now; atBytes = bytes; busy = 0; heard = candidates
+        }
+    }
+
     private fun close() { try { sock?.close() } catch (e: Exception) {} }
 
     private fun loop() {
@@ -83,13 +111,16 @@ object TpmsRadio {
                     val decoder = TpmsDecoder(TUNE_HZ) { m ->
                         messages++
                         val outC = if (Ext.outF.isNaN()) Double.NaN else (Ext.outF - 32) * 5 / 9
-                        Tpms.message(m.data, m.freqHz, System.currentTimeMillis(), outC)
+                        Tpms.message(m.data, m.freqHz, System.currentTimeMillis(), outC, m.levelDb, m.snrDb)
                     }
                     decoder.onUnreadable = { hz -> Tpms.undecoded(hz, System.currentTimeMillis()) }
+                    val meter = Meter()
                     while (running && want) {
                         val n = input.read(buf)
                         if (n < 0) break
+                        val before = System.nanoTime()
                         decoder.feed(buf, n)
+                        meter.add(n, System.nanoTime() - before, decoder.candidates)
                         if (!receiving) { receiving = true; launches = 0; note("Tire receiver connected") }
                     }
                 }

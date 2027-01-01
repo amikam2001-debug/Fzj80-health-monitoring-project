@@ -2,12 +2,14 @@ package com.example.obdmonitor
 
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.log10
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
 /** One radio message from a tire sensor: the 7 data bytes and the frequency it was heard on. */
-class TpmsMsg(val data: IntArray, val freqHz: Int, val quality: Double) {
+class TpmsMsg(val data: IntArray, val freqHz: Int, val quality: Double,
+              val levelDb: Double = Double.NaN, val snrDb: Double = Double.NaN) {   // strength, and how far above the noise
     fun hex() = data.joinToString("") { "%02x".format(it) }
 }
 
@@ -18,6 +20,8 @@ class TpmsMsg(val data: IntArray, val freqHz: Int, val quality: Double) {
 class TpmsDecoder(private val tunedHz: Int, private val onMessage: (TpmsMsg) -> Unit) {
     /** Called with the channel frequency when a clear sensor message could not be read, in neither of its two copies. */
     var onUnreadable: (Int) -> Unit = {}
+    /** How many times something that looked like the start of a message was heard. */
+    var candidates = 0; private set
     private var okAt = -10L * RATE; private var badAt = -1L; private var badHz = 0
     companion object {
         const val RATE = 250000
@@ -45,6 +49,18 @@ class TpmsDecoder(private val tunedHz: Int, private val onMessage: (TpmsMsg) -> 
         val m = t.average(); for (i in 0 until TAPS) t[i] -= m
     }
     private val templateNorm = sqrt(template.sumOf { it * it })
+    // The sync pattern is flat for stretches, so matching it only needs the running total at the ends of each stretch.
+    // This gives the same result as multiplying all 140 points, for a sixth of the work.
+    private val runSign: DoubleArray; private val runFrom: IntArray; private val runTo: IntArray
+    private val signMean: Double
+    init {
+        val raw = DoubleArray(TAPS) { SY[minOf((it * STEP / CHIP).toInt(), 31)] }
+        signMean = raw.average()
+        val starts = (0 until TAPS).filter { it == 0 || raw[it] != raw[it - 1] }
+        runFrom = starts.toIntArray()
+        runTo = IntArray(starts.size) { if (it + 1 < starts.size) starts[it + 1] else TAPS }
+        runSign = DoubleArray(starts.size) { raw[starts[it]] }
+    }
 
     /** A tone filter: mixes the tone down to zero and adds up one chip's worth of samples. */
     private class Tone(hz: Double) {
@@ -63,29 +79,35 @@ class TpmsDecoder(private val tunedHz: Int, private val onMessage: (TpmsMsg) -> 
 
     private inner class Channel(val centreHz: Int) {
         val lo = Tone((centreHz - tunedHz - TONE).toDouble()); val hi = Tone((centreHz - tunedHz + TONE).toDouble())
-        val win = DoubleArray(TAPS * 2); var pos = 0; var sum = 0.0; var sumSq = 0.0
+        val win = DoubleArray(TAPS); var pos = 0; var sum = 0.0; var sumSq = 0.0
+        val total = DoubleArray(256); var n = 0                  // running total of the last 256 values
+        var floor = 0.0                                          // the usual level when nothing is sending
         var best = 0.0; var bestAt = -1L
-        fun sample(i: Double, q: Double) {
+        fun sample(i: Double, q: Double, search: Boolean) {
             lo.push(i, q); hi.push(i, q)
-            if (count % STEP != 0L) return
-            val s = hi.level() - lo.level()
+            if (!search) return
+            val h = hi.level(); val l = lo.level()
+            val s = h - l
+            floor += if (floor == 0.0) h + l else (minOf(h + l, 3 * floor) - floor) / 65536
             val old = win[pos]; sum += s - old; sumSq += s * s - old * old
-            win[pos] = s; win[pos + TAPS] = s; pos = (pos + 1) % TAPS
+            win[pos] = s; if (++pos == TAPS) pos = 0
+            n++; total[n and 255] = total[(n - 1) and 255] + s
             val mean = sum / TAPS; val spread = sumSq - mean * sum
             var r = 0.0
             if (spread > 1e-9) {
-                var d = 0.0
-                for (k in 0 until TAPS) d += template[k] * win[pos + k]
-                r = d / (sqrt(spread) * templateNorm)
+                val from = n - TAPS
+                var d = -signMean * (total[n and 255] - total[from and 255])
+                for (k in runSign.indices) d += runSign[k] * (total[(from + runTo[k]) and 255] - total[(from + runFrom[k]) and 255])
+                if (d > 0) r = d / (sqrt(spread) * templateNorm)
             }
             if (r > 0.68 && r > best) { best = r; bestAt = count - (TAPS - 1L) * STEP - WIN + 1 }
-            if (best > 0 && count - (bestAt + TAPS * STEP) > 600) { pending.add(Cand(bestAt, centreHz)); best = 0.0 }
+            if (best > 0 && count - (bestAt + TAPS * STEP) > 600) { candidates++; pending.add(Cand(bestAt, centreHz, floor)); best = 0.0 }
         }
     }
 
-    private class Cand(val start: Long, val centreHz: Int)
+    private class Cand(val start: Long, val centreHz: Int, val floor: Double)
     private val pending = ArrayList<Cand>()
-    private val channels = CENTRES.map { Channel(it) }
+    private val channels = Array(CENTRES.size) { Channel(CENTRES[it]) }
     private var lastHex = ""; private var lastAt = -10L * RATE
 
     /** Feed raw samples as they come from the receiver: I, Q, I, Q, unsigned bytes. */
@@ -97,7 +119,8 @@ class TpmsDecoder(private val tunedHz: Int, private val onMessage: (TpmsMsg) -> 
             val i = held - 127.4f; val q = byte - 127.4f
             held = -1
             val at = (count and (RING - 1L)).toInt(); ringI[at] = i; ringQ[at] = q
-            for (c in channels) c.sample(i.toDouble(), q.toDouble())
+            val search = count % STEP == 0L
+            for (k in channels.indices) channels[k].sample(i.toDouble(), q.toDouble(), search)
             count++
             if (pending.isNotEmpty() && count - pending[0].start > 2900) decode(pending.removeAt(0))
             if (badAt >= 0 && count - badAt > 2 * RATE) { badAt = -1; onUnreadable(badHz) }
@@ -170,6 +193,9 @@ class TpmsDecoder(private val tunedHz: Int, private val onMessage: (TpmsMsg) -> 
             val level = soft(start, length, c.centreHz + e, true).sum()
             if (level > top) { top = level; freq = c.centreHz + e }
         }
-        onMessage(TpmsMsg(data, freq, q))
+        val amplitude = soft(start, length, freq, true).average() / WIN          // in the receiver's 8-bit steps
+        val db = 20 * log10(amplitude / 127.4 + 1e-9)
+        val snr = if (c.floor > 0) 20 * log10(amplitude * WIN / c.floor + 1e-9) else Double.NaN
+        onMessage(TpmsMsg(data, freq, q, db, snr))
     }
 }

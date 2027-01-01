@@ -20,6 +20,10 @@ object Tpms {
     // two numbers per sensor, worked out from recordings; they belong to the sensor, not to the wheel
     private val C = intArrayOf(149, 219, 38, 22)
     private val K = intArrayOf(14, 11, 1, 15)
+    private val LOW = intArrayOf(14, 11, 1, 15)          // the same for the second way of working out the pressure
+    private val HIGH = intArrayOf(6, 3, 5, 5)
+    private const val SECOND_BELOW = 41.5                // above this the second way has been wrong in the recordings
+    private const val RECENT_MS = 30 * 60000L            // how old a reading may be and still settle a doubt
     const val LOW_PSI = 6; const val HIGH_PSI = 48
     const val OLD_MS = 10 * 60000L
     private const val JUMP = 3.0             // a change bigger than this waits for a second message
@@ -27,7 +31,7 @@ object Tpms {
 
     private class Sensor {
         var psi = Double.NaN; var tempC: Int? = null; var at = 0L
-        var good = Double.NaN                 // last accepted pressure
+        var good = Double.NaN; var goodAt = 0L // last accepted pressure
         var pending = Double.NaN
         var why = ""; var unreadable = false
     }
@@ -84,6 +88,16 @@ object Tpms {
     }
 
     /**
+     * A second, independent way to the same number, worked out from more recordings. The two agree on nearly
+     * every message. Each is sometimes 5.6 psi off, but on different messages. Only used below SECOND_BELOW.
+     */
+    fun psiSecond(b: IntArray, sensor: Int): Double {
+        val carry = if ((b[2] and 15) + (b[5] and 15) >= 16) 1 else 0
+        val code = (16 * (HIGH[sensor] - (b[2] shr 4) - carry) + (((b[0] shr 4) + LOW[sensor]) and 15) + (b[2] and 15)) and 255
+        return 0.3472 * code - 19.45
+    }
+
+    /**
      * Temperature in C. The same byte sum also carries the sensor's mode (normal, letting air out, filling),
      * so three readings are possible and the one nearest the last known temperature is taken.
      */
@@ -92,24 +106,43 @@ object Tpms {
         return intArrayOf(s - 50, s - 66, s - 98).minByOrNull { abs(it - expect) }!!
     }
 
-    @Synchronized fun message(data: IntArray, freqHz: Int, now: Long, outsideC: Double = Double.NaN) {
+    @Synchronized fun message(data: IntArray, freqHz: Int, now: Long, outsideC: Double = Double.NaN,
+                              levelDb: Double = Double.NaN, snrDb: Double = Double.NaN) {
         val hex = data.joinToString("") { "%02x".format(it) }
+        val radio = (if (levelDb.isNaN()) "" else ",\"db\":${levelDb.roundToInt()}") + (if (snrDb.isNaN()) "" else ",\"snr\":${snrDb.roundToInt()}")
         val s = identify(data, freqHz)
-        if (s < 0) { unknownAt = now; log(now, -1, Double.NaN, null, hex, freqHz, "unknown"); return }
+        if (s < 0) { unknownAt = now; log(now, -1, Double.NaN, null, hex, freqHz, "unknown", radio); return }
         val x = sensors[s]
-        val p = psi(data, s)
+        val first = psi(data, s); val second = psiSecond(data, s)
+        val agree = abs(first - second) < 0.1 || (first >= SECOND_BELOW && first <= 70)
+        val recent = !x.good.isNaN() && now - x.goodAt < RECENT_MS
+        val both = if (agree) radio else radio + String.format(Locale.US, ",\"p1\":%.1f,\"p2\":%.1f", first, second)
+        // an impossible value means the wheel may be wrong too, unless the second way lands next to this wheel's last reading
+        if ((first < 0 || first > 70) && !(recent && abs(second - x.good) <= JUMP)) {
+            unknownAt = now; log(now, s, first, null, hex, freqHz, "unreadable", both); return
+        }
+        // when the two differ, the one nearer the reading before (or the one waiting to be confirmed) is taken
+        var near = Double.NaN
+        if (!x.pending.isNaN()) near = x.pending
+        val p = if (agree) first else {
+            val options = listOf(first, second).filter { it >= 0 && it <= 70 }
+            val confirms = options.firstOrNull { !near.isNaN() && abs(it - near) <= AGREE }
+            confirms ?: options.minByOrNull { abs(it - (if (x.good.isNaN()) first else x.good)) } ?: second
+        }
         val expect = x.tempC?.takeIf { now - x.at < 30 * 60000L }
             ?: sensors.filter { it.tempC != null && now - it.at < 30 * 60000L }.maxByOrNull { it.at }?.tempC
             ?: if (outsideC.isNaN()) 15 else outsideC.roundToInt()
         val t = temp(data, expect)
         x.at = now; x.tempC = t
-        if (p < 0 || p > 70) { x.unreadable = true; x.psi = Double.NaN; log(now, s, p, t, hex, freqHz, "unreadable"); save(); return }
         x.unreadable = false; x.psi = p
-        val jumped = !x.good.isNaN() && abs(p - x.good) > JUMP && !(!x.pending.isNaN() && abs(p - x.pending) <= AGREE)
+        val confirmed = !x.pending.isNaN() && abs(p - x.pending) <= AGREE
+        val jumped = !x.good.isNaN() && abs(p - x.good) > JUMP && !confirmed
+        val unsettled = !agree && !confirmed && !(recent && abs(p - x.good) <= JUMP)
         val outside = p < LOW_PSI - 0.25 || p > HIGH_PSI + 0.25
-        if (jumped) { x.pending = p; x.why = "Changed suddenly" } else { x.pending = Double.NaN; x.good = p; x.why = if (outside) "Outside the tested range" else "" }
-        log(now, s, p, t, hex, freqHz, if (jumped) "jump" else if (outside) "range" else "ok")
-        if (!jumped) {
+        if (jumped || unsettled) { x.pending = p; x.why = if (jumped) "Changed suddenly" else "Two possible values" }
+        else { x.pending = Double.NaN; x.good = p; x.goodAt = now; x.why = if (outside) "Outside the tested range" else "" }
+        log(now, s, p, t, hex, freqHz, if (jumped) "jump" else if (unsettled) "unsure" else if (outside) "range" else "ok", both)
+        if (!jumped && !unsettled) {
             findMessage(s, p)
             if (!outside) onReading?.invoke(map.indexOf(s), p)
         }
@@ -122,11 +155,11 @@ object Tpms {
         logger?.invoke("""{"t":$now,"ev":"tpms","state":"undecoded","hz":$channelHz}""")
     }
 
-    private fun log(now: Long, s: Int, p: Double, t: Int?, hex: String, hz: Int, state: String) {
+    private fun log(now: Long, s: Int, p: Double, t: Int?, hex: String, hz: Int, state: String, more: String = "") {
         val wheel = if (s < 0) "?" else SHORT[map.indexOf(s)]
         val sensor = if (s < 0) "?" else SHORT[s]
         val ps = if (p.isNaN()) "null" else String.format(Locale.US, "%.1f", p)
-        logger?.invoke("""{"t":$now,"ev":"tpms","wheel":"$wheel","sensor":"$sensor","psi":$ps,"c":${t ?: "null"},"hex":"$hex","hz":$hz,"state":"$state"}""")
+        logger?.invoke("""{"t":$now,"ev":"tpms","wheel":"$wheel","sensor":"$sensor","psi":$ps,"c":${t ?: "null"},"hex":"$hex","hz":$hz,"state":"$state"$more}""")
     }
 
     @Synchronized fun view(wheel: Int, now: Long = System.currentTimeMillis()): TireView {
@@ -157,7 +190,7 @@ object Tpms {
         for (i in 0..3) {
             val f = parts[i + 1].split(",")
             if (f.size < 5) continue
-            val x = sensors[i]; x.psi = dbl(f[0]); x.tempC = f[1].toIntOrNull(); x.at = f[2].toLongOrNull() ?: 0L; x.good = dbl(f[3]); x.why = f[4]
+            val x = sensors[i]; x.psi = dbl(f[0]); x.tempC = f[1].toIntOrNull(); x.at = f[2].toLongOrNull() ?: 0L; x.good = dbl(f[3]); x.why = f[4]; if (x.why.isEmpty()) x.goodAt = x.at
         }
     }
 }
