@@ -10,6 +10,7 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.DashPathEffect
@@ -20,11 +21,13 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
@@ -51,6 +54,9 @@ private const val AMBER = 0xFFF2B84B.toInt()
 private const val GREEN = 0xFF6FDCAE.toInt()
 private const val GREY = 0xFF6B8794.toInt()
 private const val AMBER_LINE = 0xFFA87A1C.toInt()
+private const val TILE = 0xFF1E3440.toInt()
+private const val VERSION = "2.7"
+private val CORNERS = arrayOf("Top right", "Bottom right", "Bottom left", "Top left")      // same order as the overlay in ObdService
 private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
 private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
 
@@ -746,30 +752,112 @@ class MainActivity : Activity() {
         box.addView(repo); box.addView(tok)
         AlertDialog.Builder(this).setTitle("Log upload (use a PRIVATE repo)").setView(box)
             .setPositiveButton("Save") { _, _ -> prefs.edit().putString("up_repo", repo.text.toString().trim()).putString("up_token", tok.text.toString().trim()).apply(); Uploader.status = "Saved. Waiting for internet" }
+            .setNeutralButton("From a USB file") { _, _ -> uploadFromFile() }
             .setNegativeButton("Cancel", null).show()
     }
 
+    private fun uploadFromFile() {
+        try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 4711) } catch (e: Exception) { toast("No file picker on this unit") }
+    }
+
+    /** One rectangular button on the Settings tab: what it does, and under it how things stand now. */
+    private inner class Tile(title: String, f: () -> Unit) {
+        val head = tv(title, 23f, INK, true)
+        val note = tv("", 18f, DIM)
+        val view = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(px(18f), px(16f), px(18f), px(16f)); minimumHeight = px(88f); gravity = Gravity.CENTER_VERTICAL
+            background = RippleDrawable(ColorStateList.valueOf(GREY), box(TILE, LINE, 10f), null)
+            isClickable = true; isFocusable = true; setOnClickListener { f(); refreshSettings() }
+            addView(head); addView(note, LinearLayout.LayoutParams(MATCH, WRAP).apply { setMargins(0, px(6f), 0, 0) })
+        }
+        fun set(title: String, text: String) { if (head.text.toString() != title) head.text = title; if (note.text.toString() != text) note.text = text }
+    }
+
+    private fun group(title: String, vararg tiles: Tile) = card().apply {
+        setPadding(px(16f), px(16f), px(16f), px(16f))
+        addView(tv(title, 20f, AMBER, true))
+        for (t in tiles) addView(t.view, vl(WRAP, px(12f)))
+    }
+
+    private lateinit var sMonitor: Tile; private lateinit var sAdapter: Tile; private lateinit var sTank: Tile; private lateinit var sTires: Tile
+    private lateinit var sFloat: Tile; private lateinit var sBackground: Tile
+    private lateinit var sUpdate: Tile; private lateinit var sUpload: Tile; private lateinit var sSave: Tile; private lateinit var sSetup: Tile; private lateinit var sDiag: Tile
+
     private fun settingsView(): View {
-        val sv = ScrollView(this); val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(28f), px(20f), px(28f), px(20f)) }
-        fun btn(t: String, f: () -> Unit) { col.addView(Button(this).apply { text = t; setOnClickListener { f() } }) }
-        btn("1. Choose adapter") { choose() }
-        btn("2. Start monitoring") { prefs.edit().putBoolean("userStopped", false).apply(); if (perms()) startForegroundService(Intent(this, ObdService::class.java)) }
-        btn("Stop monitoring") { prefs.edit().putBoolean("userStopped", true).apply(); stopService(Intent(this, ObdService::class.java)) }
-        btn("Allow background running") { startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))) }
-        btn("Floating status on/off (shows over CarPlay)") { overlayToggle() }
-        btn("Floating status: move to next corner") { val v = (prefs.getInt("overlayPos", 0) + 1) % 4; prefs.edit().putInt("overlayPos", v).apply(); toast("Floating status moves to corner ${v + 1} of 4 within a second") }
-        btn("Fast mode on/off (next connect)") { val v = !prefs.getBoolean("fast", true); prefs.edit().putBoolean("fast", v).apply(); toast("Fast mode " + if (v) "on" else "off") }
-        btn("Auto re-enable Bluetooth on/off") { val v = !prefs.getBoolean("autoBt", true); prefs.edit().putBoolean("autoBt", v).apply(); toast("Auto re-enable Bluetooth " + if (v) "on" else "off") }
-        btn("I filled the tank (reset fuel estimate)") { AlertDialog.Builder(this).setTitle("Tank filled to the pump click?").setMessage("This resets the fuel estimate to a full 25 gallons.").setPositiveButton("Yes") { _, _ -> Monitor.filled() }.setNegativeButton("Cancel", null).show() }
-        btn("Tire receiver on/off") { val v = !prefs.getBoolean("tires", true); prefs.edit().putBoolean("tires", v).apply(); toast("Tire receiver " + if (v) "on" else "off") }
-        btn("Start the tire radio driver now") { startDriver() }
-        btn("Save logs to Downloads") { exportLogs() }
-        btn("Upload setup (repo and token)") { uploadSetup() }
-        btn("Upload setup from a file (USB stick)") { try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 4711) } catch (e: Exception) { Toast.makeText(this, "No file picker on this unit", Toast.LENGTH_LONG).show() } }
-        btn("Check for app update / install") { if (Updater.readyFile != null) { if (!Updater.install(this)) Toast.makeText(this, "Allow installs from this app, then tap again", Toast.LENGTH_LONG).show() } else { Updater.checkAsync(this, prefs, true); Toast.makeText(this, "Checking... see Diagnostics", Toast.LENGTH_SHORT).show() } }
-        btn("Upload logs now") { toast("Uploading..."); Uploader.runAsync(this, prefs, File(getExternalFilesDir(null), "logs")) { r -> runOnUiThread { toast(r) } } }
-        diag = tv("", 16f, DIM).apply { typeface = Typeface.MONOSPACE }; col.addView(diag, vl(WRAP, px(16f)))
-        sv.addView(col); return sv
+        sMonitor = Tile("Monitoring") { monitorToggle() }
+        sAdapter = Tile("Adapter") { choose() }
+        sTank = Tile("I filled the tank") { AlertDialog.Builder(this).setTitle("Tank filled to the pump click?").setMessage("This resets the fuel estimate to a full 25 gallons.").setPositiveButton("Yes") { _, _ -> Monitor.filled() }.setNegativeButton("Cancel", null).show() }
+        sTires = Tile("Tire receiver") { val v = !prefs.getBoolean("tires", true); prefs.edit().putBoolean("tires", v).apply(); toast("Tire receiver " + if (v) "on" else "off") }
+        sFloat = Tile("Floating status") { floatingChoice() }
+        sBackground = Tile("Allow background running") { startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))) }
+        sUpdate = Tile("Check for update") { if (Updater.readyFile != null) { if (!Updater.install(this)) toast("Allow installs from this app, then tap again") } else { Updater.checkAsync(this, prefs, true); toast("Checking...") } }
+        sUpload = Tile("Upload logs now") { toast("Uploading..."); Uploader.runAsync(this, prefs, File(getExternalFilesDir(null), "logs")) { r -> runOnUiThread { toast(r) } } }
+        sSave = Tile("Save logs to Downloads") { exportLogs() }
+        sSetup = Tile("Upload setup") { uploadSetup() }
+        diag = tv("", 18f, DIM).apply { typeface = Typeface.MONOSPACE; visibility = View.GONE }
+        sDiag = Tile("Show diagnostics") { diag.visibility = if (diag.visibility == View.GONE) View.VISIBLE else View.GONE }
+
+        val left = listOf(group("Truck connection", sMonitor, sAdapter), group("Screen", sFloat, sBackground))
+        val right = listOf(group("Fuel and tires", sTank, sTires), group("App and logs", sUpdate, sUpload, sSave, sSetup))
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(28f), px(20f), px(28f), px(20f)) }
+        fun column(groups: List<View>) = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; groups.forEachIndexed { i, g -> addView(g, vl(WRAP, if (i == 0) 0 else px(20f))) } }
+        if (compact) col.addView(column(listOf(left[0], right[0], left[1], right[1])), vl(WRAP))
+        else {
+            val two = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; isBaselineAligned = false }
+            two.addView(column(left), LinearLayout.LayoutParams(0, WRAP, 1f))
+            two.addView(column(right), LinearLayout.LayoutParams(0, WRAP, 1f).apply { setMargins(px(20f), 0, 0, 0) })
+            col.addView(two, vl(WRAP))
+        }
+        col.addView(sDiag.view, vl(WRAP, px(20f)))
+        col.addView(diag, vl(WRAP, px(16f)))
+        return ScrollView(this).apply { addView(col) }
+    }
+
+    private fun refreshSettings() {
+        val on = Stat.state != "Stopped"
+        sMonitor.set(if (on) "Monitoring: on" else "Monitoring: off", if (on) "${Stat.state}. Tap to stop" else "Tap to start")
+        sAdapter.set("Adapter", prefs.getString("name", null)?.takeIf { it.isNotBlank() } ?: if (prefs.getString("addr", null) != null) "Chosen" else "None chosen. Tap to choose")
+        sTank.set("I filled the tank", "Reset fuel estimate to 25 gal")
+        val tires = prefs.getBoolean("tires", true)
+        sTires.set(if (tires) "Tire receiver: on" else "Tire receiver: off", if (tires) TpmsRadio.state else "Tap to switch on")
+        val floating = prefs.getBoolean("overlay", false)
+        sFloat.set("Floating status", if (!floating) "Off. Shows over CarPlay" else if (!Settings.canDrawOverlays(this)) "Needs permission. Tap" else CORNERS[prefs.getInt("overlayPos", 0) % 4])
+        val allowed = (getSystemService(POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(packageName)
+        sBackground.view.visibility = if (allowed) View.GONE else View.VISIBLE
+        sBackground.set("Allow background running", "Needed to keep monitoring")
+        val ready = Updater.readyFile != null
+        sUpdate.set(if (ready) "Install update" else "Check for update", if (ready) "${Updater.readyName} is ready" else "Version $VERSION. ${Updater.status}")
+        sUpload.set("Upload logs now", Uploader.status)
+        sSave.set("Save logs to Downloads", "For a USB stick, no internet")
+        sSetup.set("Upload setup", if (Uploader.configured(prefs)) "Set up" else "Not set up")
+        val shown = diag.visibility == View.VISIBLE
+        sDiag.set(if (shown) "Hide diagnostics" else "Show diagnostics", "Details for finding problems")
+        if (shown) diag.text = report()
+    }
+
+    private fun monitorToggle() {
+        if (Stat.state != "Stopped") {
+            AlertDialog.Builder(this).setTitle("Stop monitoring?").setMessage("No warnings and no recording until you start it again.")
+                .setPositiveButton("Stop") { _, _ -> prefs.edit().putBoolean("userStopped", true).apply(); stopService(Intent(this, ObdService::class.java)) }
+                .setNegativeButton("Cancel", null).show()
+            return
+        }
+        if (prefs.getString("addr", null) == null) { toast("Choose the adapter first"); choose(); return }
+        prefs.edit().putBoolean("userStopped", false).apply()
+        if (perms()) startForegroundService(Intent(this, ObdService::class.java))
+    }
+
+    private fun floatingChoice() {
+        val items = arrayOf("Off") + CORNERS
+        val now = if (prefs.getBoolean("overlay", false)) prefs.getInt("overlayPos", 0) % 4 + 1 else 0
+        AlertDialog.Builder(this).setTitle("Floating status over CarPlay").setSingleChoiceItems(items, now) { d, i ->
+            d.dismiss()
+            if (i == 0) prefs.edit().putBoolean("overlay", false).apply()
+            else {
+                prefs.edit().putBoolean("overlay", true).putInt("overlayPos", i - 1).apply()
+                if (!Settings.canDrawOverlays(this)) startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            }
+        }.setNegativeButton("Cancel", null).show()
     }
 
     private var updatePrompted = false
@@ -826,7 +914,7 @@ class MainActivity : Activity() {
             "trips" -> refreshTrips()
             "sensors" -> dSens.text = sensText()
             "alerts" -> if (shownEvents != m.events.size) { shownEvents = m.events.size; alertsList.removeAllViews(); if (m.events.isEmpty()) alertsList.addView(tv("No events yet.", 20f, DIM)); for (e in m.events.reversed()) alertsList.addView(eventRow(e), vl(WRAP, px(16f))) }
-            "settings" -> diag.text = report()
+            "settings" -> refreshSettings()
         }
     }
 
@@ -871,11 +959,6 @@ class MainActivity : Activity() {
         val missing = need.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isNotEmpty()) { requestPermissions(missing.toTypedArray(), 1); toast("Allow the permissions, then tap again"); return false }
         return true
-    }
-
-    private fun overlayToggle() {
-        if (!Settings.canDrawOverlays(this)) { startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))); return }
-        val v = !prefs.getBoolean("overlay", false); prefs.edit().putBoolean("overlay", v).apply(); toast("Floating status " + if (v) "on" else "off")
     }
 
     private fun choose() {
@@ -925,7 +1008,7 @@ class MainActivity : Activity() {
         val up = if (s.startedAt > 0 && s.state != "Stopped") (now - s.startedAt) / 1000 else 0
         val age = if (s.lastOkAt > 0) (now - s.lastOkAt) / 1000.0 else -1.0
         return buildString {
-            append("OBD Monitor v2.6   window: ${if (compact) "narrow (split screen)" else "full"}\nSensors: GPS ${Ext.gpsState}; weather ${Ext.weatherState}\nMarks: ${Stat.marks}   Polling paused: ${if (Stat.paused) "yes" else "no"}\nUpload: ${Uploader.status}\nUpdate: ${Updater.status}\nState: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")} (${prefs.getString("mode", "ble")})  ${s.adapter}\nTires: ${TpmsRadio.state}, ${TpmsRadio.messages} messages${if (TpmsRadio.health.isEmpty()) "" else "\n" + TpmsRadio.health}\nProtocol: ${s.protocol}   PIDs: ${s.pids}   Auto BT: ${if (prefs.getBoolean("autoBt", true)) "on" else "off"}\n")
+            append("OBD Monitor v$VERSION   window: ${if (compact) "narrow (split screen)" else "full"}\nSensors: GPS ${Ext.gpsState}; weather ${Ext.weatherState}\nMarks: ${Stat.marks}   Polling paused: ${if (Stat.paused) "yes" else "no"}\nUpload: ${Uploader.status}\nUpdate: ${Updater.status}\nState: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")} (${prefs.getString("mode", "ble")})  ${s.adapter}\nTires: ${TpmsRadio.state}, ${TpmsRadio.messages} messages${if (TpmsRadio.health.isEmpty()) "" else "\n" + TpmsRadio.health}\nProtocol: ${s.protocol}   PIDs: ${s.pids}\n")
             append("Service up: ${up / 60} min ${up % 60} s   unexpected restarts: ${s.restarts}\n")
             append("Reads per second: ${"%.1f".format(s.rate)}   avg reply: ${s.avgMs} ms\n")
             append("Requests: ${s.req}   failed: ${s.fail}\nLink drops: ${s.drops}   longest gap: ${"%.1f".format(s.maxGap / 1000.0)} s   last outage: ${"%.1f".format(s.lastOutage)} s\n")

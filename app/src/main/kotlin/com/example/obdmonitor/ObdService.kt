@@ -80,7 +80,7 @@ class ObdService : Service() {
             val d: BluetoothDevice? = i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
             event("bt ${i.action?.substringAfter("android.")} ${d?.name ?: ""} ${d?.address ?: ""} state=${i.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)} p=${i.getIntExtra("android.bluetooth.profile.extra.STATE", -1)} ws=${i.getIntExtra("wifi_state", -1)}")
             val st = i.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)
-            if (st == BluetoothAdapter.STATE_OFF) { btOn = false; if (running && prefs.getBoolean("autoBt", true)) ui.postDelayed({ tryEnable() }, 1500) }   // switch the radio back on, as Torque seems to
+            if (st == BluetoothAdapter.STATE_OFF) { btOn = false; if (running) ui.postDelayed({ tryEnable() }, 1500) }   // switch the radio back on, as Torque seems to
             if (st == BluetoothAdapter.STATE_ON) btOn = true
             if (st == BluetoothAdapter.STATE_ON || (i.action == BluetoothDevice.ACTION_ACL_CONNECTED && d?.address == prefs.getString("addr", null))) wake.release()   // reconnect right away
         }
@@ -247,7 +247,7 @@ class ObdService : Service() {
         while (running) {
             val addr = prefs.getString("addr", null)
             if (addr == null) { Stat.state = "Choose an adapter first"; Thread.sleep(2000); continue }
-            if (!btOn) { Stat.state = "Waiting: the unit's Bluetooth is off"; if (prefs.getBoolean("autoBt", true)) tryEnable(); wake.tryAcquire(2000, TimeUnit.MILLISECONDS); wake.drainPermits(); continue }
+            if (!btOn) { Stat.state = "Waiting: the unit's Bluetooth is off"; tryEnable(); wake.tryAcquire(2000, TimeUnit.MILLISECONDS); wake.drainPermits(); continue }
             try { connectOnce(addr); wait = 1000L } catch (e: Exception) { Stat.lastError = e.message ?: "error"; if (failStreak < 3 || failStreak % 10 == 0) event("error ${e.message} (try ${failStreak + 1})"); badConnects++; failStreak++ }
             if (wasConnected) {
                 failStreak = 0
@@ -282,8 +282,8 @@ class ObdService : Service() {
         if (sup.isEmpty()) { send("ATSP0", 2000); send("0100", 15000); sup = scanPids() }
         if (sup.isEmpty()) throw RuntimeException("car did not answer (key on?)")
         knownPids = sup
-        val fast = prefs.getBoolean("fast", true)
-        if (fast) send("ATAT2", 2000)
+        val fast = true      // the Settings switch is gone: fast mode is always on
+        send("ATAT2", 2000)
         Stat.protocol = clean(send("ATDP", 2000)); Stat.pids = sup.size
         event("connected pids=${sup.size} fast=$fast")
         wasConnected = true; badConnects = 0; sessionStart = System.currentTimeMillis()

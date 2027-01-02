@@ -39,6 +39,12 @@ Each build is signed with a fixed key (GitHub secrets KEYSTORE_B64 and KEYSTORE_
 - Values that cannot be real (O2 sensor stuck at 1.245 V, timing below -15 degrees, speed over 220 km/h) are logged as `reject` and not used.
 - "Upload logs now" shows the real result (uploaded, waiting for internet, or the error).
 
+## v2.7: new Settings tab
+- Rectangular buttons in four groups (Truck connection, Fuel and tires, Screen, App and logs), larger text, current state under each button. Two columns, one in split screen.
+- Start and Stop are one button (Stop asks first). Floating status on/off and corner are one choice list. Both ways of upload setup are one dialog.
+- Removed: Fast mode and Auto Bluetooth switches (both always on), Start radio driver (the app starts it itself). Diagnostics are hidden until asked for.
+- "Allow background running" shows only while Android still limits the app.
+
 ## v2.6: gear, lock-up, EGR temperature; tire reading fix
 - Drive screen: gear 1st to 4th (while moving), "locked" while the torque converter is locked up, and EGR gas temperature. Worked out from the January 1 recording; see `Drivetrain.kt`.
 - E4, E5, E8 and F9 are logged only, until what they are is confirmed. Brake strength can later be worked out from these logs (speed and F9).
