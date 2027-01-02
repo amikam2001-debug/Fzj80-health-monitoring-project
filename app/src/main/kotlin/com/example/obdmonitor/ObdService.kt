@@ -483,7 +483,8 @@ class ObdService : Service() {
         val tasks = listOf("0D" to 2000L, "10" to 2000L, "06" to 2000L, "0C" to 2000L, "04" to 4000L, "11" to 4000L, "0E" to 4000L,
             "05" to 10000L, "0F" to 10000L, "07" to 10000L, "03" to 10000L, "14" to 10000L, "15" to 10000L,
             "F8" to 2000L, "F9" to 2000L, "ED" to 4000L, "E4" to 10000L, "E5" to 10000L, "E8" to 10000L)
-            .filter { it.first in sup || it.first in Drivetrain.EXTRA }      // the extra ones are not in the truck's list of supported readings.map { Task(it.first, it.second / speedUp) }
+            .filter { it.first in sup || it.first in Drivetrain.EXTRA }      // the extra ones are not in the truck's list of supported readings
+            .map { Task(it.first, it.second / speedUp) }
         var nextCodes = System.currentTimeMillis() + 5000; var nextV = 0L; var fails = 0; var lastOk = System.currentTimeMillis()
         Stat.state = "Monitoring"
         while (running && linkUp && fails < 5 && System.currentTimeMillis() - lastOk < 10000) {
