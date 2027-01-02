@@ -39,6 +39,12 @@ Each build is signed with a fixed key (GitHub secrets KEYSTORE_B64 and KEYSTORE_
 - Values that cannot be real (O2 sensor stuck at 1.245 V, timing below -15 degrees, speed over 220 km/h) are logged as `reject` and not used.
 - "Upload logs now" shows the real result (uploaded, waiting for internet, or the error).
 
+## v2.6: gear, lock-up, EGR temperature; tire reading fix
+- Drive screen: gear 1st to 4th (while moving), "locked" while the torque converter is locked up, and EGR gas temperature. Worked out from the January 1 recording; see `Drivetrain.kt`.
+- E4, E5, E8 and F9 are logged only, until what they are is confirmed. Brake strength can later be worked out from these logs (speed and F9).
+- No new warnings yet: normal values for this truck come first.
+- Tires: a message whose two pressure calculations are more than 6 psi apart is now skipped. Such messages showed up to 59 psi at the start of a drive. Their encoding is not solved yet, so a wheel may keep an older reading for some minutes.
+
 ## v2.5: recording the hidden readings
 - The v2.4 test found 23 service 01 readings beyond the standard list (C3 to FA). Sensors tab: "Guided switch test" (brake, accelerator, shifter, engine start, A/C; about 3 minutes, parked) and "Record hidden readings" for a drive. Normal monitoring continues.
 

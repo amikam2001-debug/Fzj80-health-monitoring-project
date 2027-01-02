@@ -15,6 +15,7 @@ object Monitor {
     @Volatile var load = Double.NaN; @Volatile var iatF = Double.NaN; @Volatile var stft = Double.NaN
     @Volatile var ltft = Double.NaN; @Volatile var maf = Double.NaN; @Volatile var volts = Double.NaN
     @Volatile var instMpg = Double.NaN
+    @Volatile var gear = 0; @Volatile var lockup = false; @Volatile var egrF = Double.NaN
     @Volatile var rawMph = Double.NaN          // as the truck reports it, before the tire factor
     private val seen = HashMap<String, Long>()  // when each value last arrived
     private var lastTick = 0L; private var winT = 0.0; private var winMin = 999.0; private var lastTireSave = 0L
@@ -108,6 +109,8 @@ object Monitor {
             "06" -> stft = b[0] * 100 / 128.0 - 100
             "07" -> ltft = b[0] * 100 / 128.0 - 100
             "10" -> maf = (b[0] * 256 + b[1]) / 100.0
+            "F8" -> { gear = Drivetrain.gear(b[0]); lockup = Drivetrain.locked(b[0]) }
+            "ED" -> egrF = Drivetrain.egrF(b[0])
         }
     }
     @Synchronized fun voltage(s: String, now: Long = System.currentTimeMillis()) { Regex("[0-9]+(\\.[0-9]+)?").find(s)?.value?.toDoubleOrNull()?.let { volts = it; seen["V"] = now } }
@@ -120,6 +123,8 @@ object Monitor {
         if (old("0C", 5000)) rpm = Double.NaN
         if (old("06", 5000)) stft = Double.NaN
         if (old("04", 10000)) load = Double.NaN
+        if (old("F8", 5000)) { gear = 0; lockup = false }
+        if (old("ED", 10000)) egrF = Double.NaN
         if (old("05", 30000)) coolantF = Double.NaN
         if (old("0F", 30000)) iatF = Double.NaN
         if (old("07", 30000)) ltft = Double.NaN

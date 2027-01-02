@@ -73,6 +73,7 @@ class MainActivity : Activity() {
     private lateinit var dMpg: TextView; private lateinit var dTrip: TextView; private lateinit var dCity: TextView; private lateinit var dHwy: TextView
     private lateinit var dFuel: TextView; private lateinit var dFuelFill: View; private lateinit var dFuelRest: View; private lateinit var dRange: TextView
     private lateinit var dBatt: TextView; private lateinit var dBattNote: TextView
+    private lateinit var dGear: TextView; private lateinit var dLock: TextView; private lateinit var dEgr: TextView
     private lateinit var dStft: TextView; private lateinit var dLtft: TextView; private lateinit var dTrimNote: TextView
     private lateinit var dEvents: LinearLayout; private lateinit var alertsList: LinearLayout; private lateinit var diag: TextView
     private var shownEvents = -1
@@ -257,13 +258,19 @@ class MainActivity : Activity() {
         val br = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.BOTTOM }
         dBatt = tv("--", 60f, INK, true); br.addView(dBatt); br.addView(tv("V", 24f, DIM).apply { setPadding(px(8f), 0, 0, px(6f)) })
         c4.addView(br, vl(WRAP, px(12f))); dBattNote = tv("", 17f, GREEN); c4.addView(dBattNote, vl(WRAP, px(12f)))
-        row2.addView(c4, wl(3f))
+        row2.addView(c4, wl(2.6f))
         // fuel trim
         val c5 = card(); c5.addView(tv("Fuel trim", 18f, DIM))
         fun trimRow(label: String): TextView { val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }; r.addView(tv(label, 18f, INK), LinearLayout.LayoutParams(0, WRAP, 1f)); val n = tv("--", 36f, INK, true); r.addView(n); c5.addView(r, vl(WRAP, px(12f))); return n }
         dStft = trimRow("Short-term"); dLtft = trimRow("Long-term")
         dTrimNote = tv("", 18f, AMBER); c5.addView(dTrimNote, vl(WRAP, px(12f)))
-        row2.addView(c5, wl(3f, g))
+        row2.addView(c5, wl(2.8f, g))
+        // gear, lock-up and EGR gas temperature
+        val cGear = card(); cGear.addView(tv("Gear and EGR", 18f, DIM))
+        val gr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.BOTTOM }
+        dGear = tv("--", 60f, INK, true); gr.addView(dGear); dLock = tv("", 22f, GREEN, true); gr.addView(dLock.apply { setPadding(px(10f), 0, 0, px(8f)) })
+        cGear.addView(gr, vl(WRAP, px(8f))); dEgr = tv("EGR --", 22f, INK, true); cGear.addView(dEgr, vl(WRAP, px(8f)))
+        row2.addView(cGear, wl(2.6f, g))
         // events
         val c6 = card(); c6.addView(tv("Latest events", 18f, DIM)); dEvents = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         c6.addView(dEvents, vl(WRAP, px(10f)))
@@ -271,7 +278,7 @@ class MainActivity : Activity() {
             addView(Button(this@MainActivity).apply { text = "Mark sound glitch"; textSize = 20f; minHeight = px(70f); setOnClickListener { cmd(ObdService.ACT_MARK); Toast.makeText(this@MainActivity, "Marked", Toast.LENGTH_SHORT).show() } })
             addView(Button(this@MainActivity).apply { text = "Pause / resume polling"; textSize = 20f; minHeight = px(70f); setOnClickListener { cmd(ObdService.ACT_PAUSE) } })
         }, vl(WRAP, px(10f)))
-        row2.addView(c6, wl(6f, g))
+        row2.addView(c6, wl(5f, g))
         val cExt = card(); cExt.addView(tv("Outside, altitude, road grade", 18f, DIM)); dExt = tv("--", 24f, INK, true); cExt.addView(dExt, vl(WRAP, px(10f)))
         if (compact) {
             // narrow window (half of the split screen): one column that scrolls, same cards
@@ -279,7 +286,7 @@ class MainActivity : Activity() {
             val sv = ScrollView(this); val c = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(14f), px(6f), px(14f), px(14f)) }
             fun add(v: View, hh: Float) = c.addView(v, vl(px(hh), px(12f)))
             fun pair(l: View, r: View, hh: Float) { val rr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }; rr.addView(l, wl(1f)); rr.addView(r, wl(1f, px(12f))); c.addView(rr, vl(px(hh), px(12f))) }
-            add(c1, 340f); add(tp, 340f); pair(a.third, b2.third, 170f); add(c3, 320f); pair(c4, c5, 190f); add(cExt, 110f); add(c6, 360f)
+            add(c1, 340f); add(tp, 340f); pair(a.third, b2.third, 170f); add(c3, 320f); pair(c4, c5, 190f); pair(cGear, cExt, 170f); add(c6, 360f)
             sv.addView(c); return sv
         }
         return root
@@ -844,6 +851,9 @@ class MainActivity : Activity() {
         dTrimNote.setTextColor(if (!lm.isNaN() && lm >= 10) AMBER else DIM)
         dEvents.removeAllViews(); for (e in m.events.reversed().take(3)) dEvents.addView(eventRow(e), vl(WRAP, px(10f)))
         if (m.events.isEmpty()) dEvents.addView(tv("No events yet.", 17f, DIM))
+        dGear.text = Drivetrain.gearName(if (m.mph.isNaN() || m.mph < 2) 0 else m.gear)        // standing still the truck reports 1st even in P
+        dLock.text = if (m.lockup) "locked" else ""
+        dEgr.text = "EGR ${fmt(m.egrF)} °F"
         dExt?.text = extLine()
     }
 
@@ -915,7 +925,7 @@ class MainActivity : Activity() {
         val up = if (s.startedAt > 0 && s.state != "Stopped") (now - s.startedAt) / 1000 else 0
         val age = if (s.lastOkAt > 0) (now - s.lastOkAt) / 1000.0 else -1.0
         return buildString {
-            append("OBD Monitor v2.5   window: ${if (compact) "narrow (split screen)" else "full"}\nSensors: GPS ${Ext.gpsState}; weather ${Ext.weatherState}\nMarks: ${Stat.marks}   Polling paused: ${if (Stat.paused) "yes" else "no"}\nUpload: ${Uploader.status}\nUpdate: ${Updater.status}\nState: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")} (${prefs.getString("mode", "ble")})  ${s.adapter}\nTires: ${TpmsRadio.state}, ${TpmsRadio.messages} messages${if (TpmsRadio.health.isEmpty()) "" else "\n" + TpmsRadio.health}\nProtocol: ${s.protocol}   PIDs: ${s.pids}   Auto BT: ${if (prefs.getBoolean("autoBt", true)) "on" else "off"}\n")
+            append("OBD Monitor v2.6   window: ${if (compact) "narrow (split screen)" else "full"}\nSensors: GPS ${Ext.gpsState}; weather ${Ext.weatherState}\nMarks: ${Stat.marks}   Polling paused: ${if (Stat.paused) "yes" else "no"}\nUpload: ${Uploader.status}\nUpdate: ${Updater.status}\nState: ${s.state}\nAdapter: ${prefs.getString("name", "none chosen")} (${prefs.getString("mode", "ble")})  ${s.adapter}\nTires: ${TpmsRadio.state}, ${TpmsRadio.messages} messages${if (TpmsRadio.health.isEmpty()) "" else "\n" + TpmsRadio.health}\nProtocol: ${s.protocol}   PIDs: ${s.pids}   Auto BT: ${if (prefs.getBoolean("autoBt", true)) "on" else "off"}\n")
             append("Service up: ${up / 60} min ${up % 60} s   unexpected restarts: ${s.restarts}\n")
             append("Reads per second: ${"%.1f".format(s.rate)}   avg reply: ${s.avgMs} ms\n")
             append("Requests: ${s.req}   failed: ${s.fail}\nLink drops: ${s.drops}   longest gap: ${"%.1f".format(s.maxGap / 1000.0)} s   last outage: ${"%.1f".format(s.lastOutage)} s\n")

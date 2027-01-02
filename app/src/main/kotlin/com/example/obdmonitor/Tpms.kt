@@ -23,6 +23,7 @@ object Tpms {
     private val LOW = intArrayOf(14, 11, 1, 15)          // the same for the second way of working out the pressure
     private val HIGH = intArrayOf(6, 3, 5, 5)
     private const val SECOND_BELOW = 41.5                // above this the second way has been wrong in the recordings
+    private const val ONE_STEP = 6.0                     // on a good message the two ways are equal or 5.6 psi apart
     private const val RECENT_MS = 30 * 60000L            // how old a reading may be and still settle a doubt
     const val LOW_PSI = 6; const val HIGH_PSI = 48
     const val OLD_MS = 10 * 60000L
@@ -123,6 +124,11 @@ object Tpms {
         if (s < 0) { unknownAt = now; log(now, -1, Double.NaN, null, hex, freqHz, "unknown", radio); return }
         val x = sensors[s]
         val first = psi(data, s); val second = psiSecond(data, s)
+        // Further apart than one step: a kind of message this decoder cannot read yet (seen on all four wheels for the
+        // first minutes of a drive on January 1). It is logged for later work and changes nothing on the screen.
+        if (abs(first - second) > ONE_STEP) {
+            log(now, s, Double.NaN, null, hex, freqHz, "unsure", radio + String.format(Locale.US, ",\"p1\":%.1f,\"p2\":%.1f", first, second)); return
+        }
         val agree = abs(first - second) < 0.1 || (first >= SECOND_BELOW && first <= 70)
         val recent = !x.good.isNaN() && now - x.goodAt < RECENT_MS
         val both = if (agree) radio else radio + String.format(Locale.US, ",\"p1\":%.1f,\"p2\":%.1f", first, second)

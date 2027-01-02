@@ -128,7 +128,13 @@ class ObdService : Service() {
         "10" to D("MAF") { "%.2f g/s".format((it[0] * 256 + it[1]) / 100.0) },
         "11" to D("Throttle") { "%.0f %%".format(it[0] * 100 / 255.0) },
         "14" to D("O2 B1S1") { "%.3f V".format(it[0] / 200.0) },
-        "15" to D("O2 B1S2") { "%.3f V".format(it[0] / 200.0) })
+        "15" to D("O2 B1S2") { "%.3f V".format(it[0] / 200.0) },
+        "F8" to D("Gear") { Drivetrain.gearName(Drivetrain.gear(it[0])) + if (Drivetrain.locked(it[0])) " locked" else "" },
+        "ED" to D("EGR temp") { "%.0f F".format(Drivetrain.egrF(it[0])) },
+        "E4" to D("Extra E4") { "%02X".format(it[0]) },
+        "E5" to D("Extra E5") { "%02X".format(it[0]) },
+        "E8" to D("Extra E8") { "%02X".format(it[0]) },
+        "F9" to D("Extra F9") { "%02X".format(it[0]) })
 
     override fun onBind(i: Intent?): IBinder? = null
 
@@ -475,8 +481,9 @@ class ObdService : Service() {
     private fun pollLoop(sup: Set<String>, fast: Boolean) {
         val speedUp = if (prefs.getString("mode", "ble") == "classic") 2L else 1L      // classic Bluetooth answers in about 50 ms, so poll twice as often
         val tasks = listOf("0D" to 2000L, "10" to 2000L, "06" to 2000L, "0C" to 2000L, "04" to 4000L, "11" to 4000L, "0E" to 4000L,
-            "05" to 10000L, "0F" to 10000L, "07" to 10000L, "03" to 10000L, "14" to 10000L, "15" to 10000L)
-            .filter { it.first in sup }.map { Task(it.first, it.second / speedUp) }
+            "05" to 10000L, "0F" to 10000L, "07" to 10000L, "03" to 10000L, "14" to 10000L, "15" to 10000L,
+            "F8" to 2000L, "F9" to 2000L, "ED" to 4000L, "E4" to 10000L, "E5" to 10000L, "E8" to 10000L)
+            .filter { it.first in sup || it.first in Drivetrain.EXTRA }      // the extra ones are not in the truck's list of supported readings.map { Task(it.first, it.second / speedUp) }
         var nextCodes = System.currentTimeMillis() + 5000; var nextV = 0L; var fails = 0; var lastOk = System.currentTimeMillis()
         Stat.state = "Monitoring"
         while (running && linkUp && fails < 5 && System.currentTimeMillis() - lastOk < 10000) {
@@ -495,14 +502,14 @@ class ObdService : Service() {
             t.next = now + t.every
             val raw = send("01" + t.pid + if (fast) "1" else "", 3000); val b = bytes(raw, t.pid); Stat.req++
             val d = dec[t.pid]!!
-            val txt = try { if (b != null) d.f(b) else null } catch (e: Exception) { null }
+            val txt = try { if (b != null && b.isNotEmpty()) d.f(b) else null } catch (e: Exception) { null }
             val n = System.currentTimeMillis()
             if (txt != null) {
                 fails = 0; Stat.ok++; Stat.maxGap = maxOf(Stat.maxGap, n - lastOk); lastOk = n; Stat.lastOkAt = n; okTimes.add(n)
                 Stat.avgMs = if (Stat.avgMs == 0L) lastMs else (Stat.avgMs * 9 + lastMs) / 10
-                if (plausible(t.pid, b!!)) { Stat.values[d.name] = txt; Monitor.update(t.pid, b, n); logLine("""{"t":$n,"pid":"${t.pid}","ms":$lastMs,"v":"$txt"}""") }
+                if (plausible(t.pid, b!!)) { Stat.values[d.name] = txt; Monitor.update(t.pid, b, n); logLine("""{"t":$n,"pid":"${t.pid}","ms":$lastMs,"v":"$txt"${if (t.pid in Drivetrain.EXTRA) ",\"raw\":\"%02X\"".format(b[0]) else ""}}""") }
                 else logLine("""{"t":$n,"ev":"reject","pid":"${t.pid}","v":"$txt"}""")
-            } else { fails++; Stat.fail++; logLine("""{"t":$n,"ev":"fail","pid":"${t.pid}","raw":"${clean(raw).replace('"', ' ').take(40)}"}""") }
+            } else if (t.pid !in Drivetrain.EXTRA) { fails++; Stat.fail++; logLine("""{"t":$n,"ev":"fail","pid":"${t.pid}","raw":"${clean(raw).replace('"', ' ').take(40)}"}""") }
         }
     }
 
